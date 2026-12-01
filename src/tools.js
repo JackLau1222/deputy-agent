@@ -274,7 +274,7 @@ export const TOOL_DEFS = {
       const found = resolveSession(input.session);
       if (found.error) return { error: found.error, candidates: (found.sessions ?? []).map(sessionLabel) };
       const s = found.session;
-      const res = injectPrompt(s.sessionId, input.instruction, { submit: input.submit !== false });
+      const res = await injectPrompt(s.sessionId, input.instruction, { submit: input.submit !== false });
       log.info(`注入指示 → ${s.sessionId.slice(0, 8)} (${s.cwd}): ${input.instruction.slice(0, 120)}`);
       return { ...res, session: { id: s.sessionId.slice(0, 8), cwd: s.cwd } };
     },

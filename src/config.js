@@ -33,7 +33,7 @@ export function parseEnvFile(text) {
 function loadEnvChain() {
   const files = [
     path.join(ROOT, '.env'),
-    path.join(HOME, '.config/jack-agent/jack-agent.env'),
+    path.join(HOME, '.config/deputy-agent/deputy-agent.env'),
     path.join(HOME, '.config/lark-mcp/lark-mcp.env'),
   ];
   for (const file of files) {
@@ -135,6 +135,6 @@ export function assertConfig() {
   if (!config.feishu.appSecret) missing.push('LARK_APP_SECRET');
   if (!config.llm.apiKey) missing.push('CVIAUTO_API_KEY');
   if (missing.length) {
-    throw new Error(`缺少必需配置: ${missing.join(', ')}（可在 .env 或 ~/.config/jack-agent/jack-agent.env 中设置）`);
+    throw new Error(`缺少必需配置: ${missing.join(', ')}（可在 .env 或 ~/.config/deputy-agent/deputy-agent.env 中设置）`);
   }
 }

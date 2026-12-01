@@ -298,7 +298,7 @@ function knownChats() {
 
 async function main() {
   assertConfig();
-  log.info(`启动 jack-agent，模型 ${config.llm.model} @ ${config.llm.baseUrl}`);
+  log.info(`启动 deputy-agent，模型 ${config.llm.model} @ ${config.llm.baseUrl}`);
   if (!config.security.allowedOpenIds.length) {
     log.warn('ALLOWED_OPEN_IDS 未配置：当前会接受任意私聊用户。建议补上白名单。');
   }
@@ -327,7 +327,7 @@ async function main() {
     },
   });
 
-  log.info('jack-agent 就绪');
+  log.info('deputy-agent 就绪');
 }
 
 for (const sig of ['SIGINT', 'SIGTERM']) {

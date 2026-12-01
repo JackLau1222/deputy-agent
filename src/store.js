@@ -129,4 +129,4 @@ export function createStore(dbPath, historyLimit = () => config.agent.historyMes
   };
 }
 
-export const store = createStore(path.join(config.dataDir, 'jack-agent.db'));
+export const store = createStore(path.join(config.dataDir, 'deputy-agent.db'));

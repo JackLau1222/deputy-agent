@@ -1,4 +1,4 @@
-# jack-agent
+# deputy-agent
 
 飞书私聊机器人 → 自研 agent 循环 → 多 agent 委派 → 主动定时推送。
 
@@ -30,9 +30,9 @@
 ## 配置
 
 ```bash
-cp .env.example ~/.config/jack-agent/jack-agent.env
-chmod 600 ~/.config/jack-agent/jack-agent.env
-$EDITOR ~/.config/jack-agent/jack-agent.env
+cp .env.example ~/.config/deputy-agent/deputy-agent.env
+chmod 600 ~/.config/deputy-agent/deputy-agent.env
+$EDITOR ~/.config/deputy-agent/deputy-agent.env
 ```
 
 `LARK_APP_ID` / `LARK_APP_SECRET` 会自动从 `~/.config/lark-mcp/lark-mcp.env` 兜底读取。
@@ -49,8 +49,8 @@ node src/selftest.js --report                     # 生成一次日报（见下�
 
 ```bash
 systemctl --user daemon-reload
-systemctl --user enable --now jack-agent
-journalctl --user -u jack-agent -f
+systemctl --user enable --now deputy-agent
+journalctl --user -u deputy-agent -f
 ```
 
 ## 两种收消息通道
@@ -96,7 +96,7 @@ journalctl --user -u jack-agent -f
 ```
 src/
   index.js        入口：事件归一化、命令、串行队列、启动
-  config.js       env 链加载（repo .env → ~/.config/jack-agent → lark-mcp.env）
+  config.js       env 链加载（repo .env → ~/.config/deputy-agent → lark-mcp.env）
   llm.js          Anthropic Messages 客户端（重试/超时）
   mcp.js          极简 MCP streamable-HTTP 客户端（兼容有状态/无状态两种服务）
   tools.js        工具目录 + 执行器（bash/文件/委派/Jira 桥接）
@@ -113,8 +113,8 @@ src/
 ## 开发约定
 
 - **Commit message 用英文**（标题 + 正文），遵循 Conventional Commits：`feat:` / `fix:` / `refactor:` / `docs:` / `chore:`
-- 改动只在 `src/` 里，改完 `systemctl --user restart jack-agent` 生效
-- 密钥只写在 `~/.config/jack-agent/jack-agent.env`（600），不进仓库
+- 改动只在 `src/` 里，改完 `systemctl --user restart deputy-agent` 生效
+- 密钥只写在 `~/.config/deputy-agent/deputy-agent.env`（600），不进仓库
 
 ## 需求与回归测试
 

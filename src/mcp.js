@@ -104,7 +104,7 @@ export class McpClient {
       params: {
         protocolVersion: '2025-06-18',
         capabilities: {},
-        clientInfo: { name: 'jack-agent', version: '0.1.0' },
+        clientInfo: { name: 'deputy-agent', version: '0.1.0' },
       },
     });
     await this.#request(

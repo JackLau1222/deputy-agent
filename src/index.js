@@ -8,7 +8,8 @@ import { runAgent } from './agent-loop.js';
 import { startScheduler, stopScheduler } from './scheduler.js';
 import { buildDailyJiraReport } from './daily-report.js';
 import { startPoller } from './poller.js';
-import { listSessions, sessionLabel } from './dsh.js';
+import { listSessions, sessionLabel, resolveSession } from './dsh.js';
+import { startWatcher, addWatch, removeWatch, watchedSessions } from './watcher.js';
 
 let mcp;
 let wsClient;
@@ -120,6 +121,53 @@ async function handleCommand(msg, text) {
     return true;
   }
 
+  const parts = text.trim().split(/\s+/);
+  const head = (parts[0] || '').toLowerCase();
+
+  if (head === '/watch' || head === '盯' || head === '/unwatch' || head === '别盯') {
+    const ref = parts.slice(1).join(' ').trim();
+    const removing = head === '/unwatch' || head === '别盯';
+
+    if (!ref) {
+      const ids = watchedSessions();
+      if (!ids.length) {
+        await sendText(msg.chatId, '目前没有盯任何会话。\n用法：`/watch herdr` 或 `/watch VQC0901`');
+        return true;
+      }
+      const live = new Map(listSessions().map((s) => [s.sessionId, s]));
+      const lines = [`正在盯 ${ids.length} 个会话：`, ''];
+      for (const id of ids) {
+        const s = live.get(id);
+        lines.push(s ? `· ${sessionLabel(s)}` : `· ${id.slice(0, 8)}（已不在运行）`);
+      }
+      lines.push('', '取消：`/unwatch <同上的目录名>`');
+      await sendText(msg.chatId, lines.join('\n'));
+      return true;
+    }
+
+    const found = resolveSession(ref);
+    if (found.error) {
+      const cands = (found.sessions ?? []).map(sessionLabel);
+      await sendText(
+        msg.chatId,
+        cands.length ? `${found.error}\n\n${cands.join('\n')}` : found.error,
+      );
+      return true;
+    }
+
+    if (removing) {
+      removeWatch(found.session.sessionId);
+      await sendText(msg.chatId, `已取消监听：${sessionLabel(found.session)}`);
+    } else {
+      addWatch(found.session);
+      await sendText(
+        msg.chatId,
+        `已盯住：${sessionLabel(found.session)}\n它每跑完一轮我就给你推一条消息（含用时、工具调用数、最后的回复）。`,
+      );
+    }
+    return true;
+  }
+
   if (cmd === '/agents' || cmd === '会话' || cmd === 'agents') {
     const sessions = listSessions();
     if (!sessions.length) {
@@ -149,6 +197,8 @@ async function handleCommand(msg, text) {
         '· 直接说需求，例如「查一下我未解决的 Jira 问题」「C2600051-2559 卡在哪」',
         '· /report —— 立刻生成一次 Jira 日报（不等定时）',
         '· /reset —— 清空本会话上下文',
+        '· /watch <目录名> —— 盯住某个会话，它跑完一轮就推消息给你',
+        '· /unwatch <目录名> —— 取消监听',
         '· /whoami —— 查看当前 open_id / chat_id',
         '',
         `定时巡检：每天 ${config.schedule.jiraDailyTime} 自动推 Jira 日报`,
@@ -265,6 +315,17 @@ async function main() {
     isPrimaryHealthy: () => isWsHealthy(wsClient),
   });
   startScheduler(runDailyReport);
+
+  startWatcher({
+    notify: async (text) => {
+      const target = config.adminChatId || store.getJson('last_chat_id');
+      if (!target) {
+        log.warn('没有可投递的会话，跳过会话通知');
+        return;
+      }
+      await sendText(target, text);
+    },
+  });
 
   log.info('jack-agent 就绪');
 }

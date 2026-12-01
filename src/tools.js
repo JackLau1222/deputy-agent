@@ -4,6 +4,7 @@ import path from 'node:path';
 import { config } from './config.js';
 import { log } from './log.js';
 import { listSessions, resolveSession, summarizeSession, injectPrompt, sessionLabel } from './dsh.js';
+import { addWatch } from './watcher.js';
 
 const MAX_OUT = config.agent.maxToolResultChars;
 
@@ -276,7 +277,17 @@ export const TOOL_DEFS = {
       const s = found.session;
       const res = await injectPrompt(s.sessionId, input.instruction, { submit: input.submit !== false });
       log.info(`注入指示 → ${s.sessionId.slice(0, 8)} (${s.cwd}): ${input.instruction.slice(0, 120)}`);
-      return { ...res, session: { id: s.sessionId.slice(0, 8), cwd: s.cwd } };
+      // Auto-watch: if we just handed it work, report back the moment it lands.
+      let watching = false;
+      if (res.ok) {
+        try {
+          addWatch(s);
+          watching = true;
+        } catch (err) {
+          log.warn('自动监听会话失败:', err?.message ?? err);
+        }
+      }
+      return { ...res, watching, session: { id: s.sessionId.slice(0, 8), cwd: s.cwd } };
     },
   },
 

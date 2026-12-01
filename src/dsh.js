@@ -89,7 +89,7 @@ export function resolveSession(ref) {
   return { error: `找不到匹配 "${ref}" 的会话`, sessions };
 }
 
-function transcriptPath(sessionId) {
+export function transcriptPath(sessionId) {
   let dirs;
   try {
     dirs = fs.readdirSync(SESSIONS_DIR);
@@ -108,20 +108,20 @@ function transcriptPath(sessionId) {
  * parsed events, oldest first. Frames are independent, so this avoids
  * decompressing megabytes of history just to see the latest activity.
  */
-export function readTailEvents(sessionId, { frames = 16 } = {}) {
+export function readTailEvents(sessionId, { frames = 16, maxBytes = MAX_READ_BYTES } = {}) {
   const file = transcriptPath(sessionId);
   if (!file) return { error: '找不到该会话的转录文件' };
 
   let buf;
   try {
     const size = fs.statSync(file).size;
-    if (size <= MAX_READ_BYTES) {
+    if (size <= maxBytes) {
       buf = fs.readFileSync(file);
     } else {
-      // Huge history: read a tail slice and fall back to the first frame
-      // boundary found inside it (history fidelity can drop, activity cannot).
+      // Huge history: read only the tail slice and start from the first frame
+      // boundary inside it — enough to see recent activity, far cheaper.
       const fd = fs.openSync(file, 'r');
-      buf = Buffer.alloc(4 * 1024 * 1024);
+      buf = Buffer.alloc(maxBytes);
       fs.readSync(fd, buf, 0, buf.length, size - buf.length);
       fs.closeSync(fd);
     }

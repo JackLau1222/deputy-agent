@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { config } from './config.js';
 import { log } from './log.js';
+import { listSessions, resolveSession, summarizeSession, injectPrompt, sessionLabel } from './dsh.js';
 
 const MAX_OUT = config.agent.maxToolResultChars;
 
@@ -200,6 +201,82 @@ export const TOOL_DEFS = {
           .slice(0, 300)
           .map((e) => `${e.isDirectory() ? 'd' : '-'} ${e.name}`),
       };
+    },
+  },
+
+  /* ---- 本机正在运行的 dsh agent 会话（远程查看 / 下指令） ---- */
+  list_agents: {
+    name: 'list_agents',
+    description:
+      '列出本机当前正在运行的 dsh agent 会话（含工作目录、运行时长、pid）。用户问"哪些 agent 在跑""几个任务"时用它。',
+    input_schema: { type: 'object', properties: {}, required: [] },
+    async run() {
+      const sessions = listSessions();
+      if (!sessions.length) return { sessions: [], note: '当前没有正在运行的 dsh 会话' };
+      return {
+        count: sessions.length,
+        sessions: sessions.map((s) => ({
+          id: s.sessionId.slice(0, 8),
+          fullId: s.sessionId,
+          cwd: s.cwd,
+          pid: s.pid,
+          ageMin: s.ageMin,
+          label: sessionLabel(s),
+        })),
+      };
+    },
+  },
+
+  agent_status: {
+    name: 'agent_status',
+    description:
+      '查看某个正在运行的 dsh agent 会话当前在干什么：最后一次用户指令、最后一次助手回复、最近调用的工具、是否有后台任务在跑。session 可传 id 前缀或工作目录片段。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        session: { type: 'string', description: '会话 id 前缀，或工作目录里的片段（如 herdr、cameraservice）' },
+      },
+      required: ['session'],
+    },
+    async run(input) {
+      const found = resolveSession(input.session);
+      if (found.error) return { error: found.error, candidates: (found.sessions ?? []).map(sessionLabel) };
+      const s = found.session;
+      const sum = summarizeSession(s.sessionId);
+      if (sum.error) return { error: sum.error, session: { id: s.sessionId.slice(0, 8), cwd: s.cwd } };
+      const clipText = (t, n = 700) => (t && t.length > n ? `${t.slice(0, n)}…` : t || '');
+      return {
+        session: { id: s.sessionId.slice(0, 8), fullId: s.sessionId, cwd: s.cwd, pid: s.pid, ageMin: s.ageMin },
+        lastActivity: sum.lastEventLabel,
+        lastUser: clipText(sum.lastUserText),
+        lastAssistant: clipText(sum.lastAssistantText),
+        runningJob: sum.runningJob,
+        recentTools: sum.recentTools.map((t) => `${t.name} ${t.args}`.trim()),
+        scannedEvents: sum.eventCount,
+      };
+    },
+  },
+
+  agent_send: {
+    name: 'agent_send',
+    description:
+      '给某个正在运行的 dsh agent 会话发送新的指示（写入它的输入框并回车提交）。属于写操作：执行前必须先把"要发给哪个会话、发什么"告诉用户并得到确认。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        session: { type: 'string', description: '会话 id 前缀，或工作目录片段' },
+        instruction: { type: 'string', description: '要发送的指示正文' },
+        submit: { type: 'boolean', description: '是否立刻回车提交，默认 true' },
+      },
+      required: ['session', 'instruction'],
+    },
+    async run(input) {
+      const found = resolveSession(input.session);
+      if (found.error) return { error: found.error, candidates: (found.sessions ?? []).map(sessionLabel) };
+      const s = found.session;
+      const res = injectPrompt(s.sessionId, input.instruction, { submit: input.submit !== false });
+      log.info(`注入指示 → ${s.sessionId.slice(0, 8)} (${s.cwd}): ${input.instruction.slice(0, 120)}`);
+      return { ...res, session: { id: s.sessionId.slice(0, 8), cwd: s.cwd } };
     },
   },
 

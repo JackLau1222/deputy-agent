@@ -63,10 +63,29 @@ journalctl --user -u jack-agent -f
 两者都往同一条 `handleIncoming` 里灌，按 `message_id` 去重，**同时开着不会重复回复**。
 长连接配好后轮询可以留着不动（几乎无成本），也可以 `POLL_ENABLED=0` 关掉。
 
+## 远程查看 / 指挥本机 agent
+
+人不在电脑旁时，可以直接在飞书里看本机正在跑的 dsh 会话，并给它们下新指令。
+
+| 能力 | 实现来源 |
+|---|---|
+| 会话发现 | `~/.dsh-tui/inject/servers.json`（pid / sessionId / cwd / socketPath） |
+| 读进度 | `~/.dsh/sessions/<cwd-slug>/<sessionId>/session.v4.jsonl.zstd` —— 该文件是**多次 flush 拼接的 zstd 帧序列**，需按帧从尾部解压（`zstdDecompressSync` 只能读第一帧） |
+| 下指令 | Unix socket `~/.dsh-tui/inject/<sessionId>.sock`，发送 `prompt.append` + `prompt.submit` |
+
+用法：
+
+- `/agents` —— 列出所有在跑的会话（不走大模型，秒回）
+- 「看下 herdr 在干什么」→ `agent_status`：最后一条用户指令、最后一条助手回复、最近工具调用、是否挂着后台任务
+- 「让 cameraservice 那个先跑一遍构建」→ `agent_send`：写入它的输入框并回车（写操作，会先跟你确认）
+
+会话用 **id 前缀**（`d0d1748a`）或**工作目录片段**（`herdr`、`cameraservice`）指代；片段匹配到多个会列出候选让你选。
+
 ## 对话指令
 
 | 指令 | 作用 |
 |---|---|
+| `/agents` | 列出本机正在运行的 dsh 会话 |
 | `/report` | 立刻生成一次 Jira 日报，不等定时 |
 | `/reset` | 清空本会话上下文 |
 | `/whoami` | 查看 open_id / chat_id |

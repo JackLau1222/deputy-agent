@@ -8,6 +8,7 @@ import { runAgent } from './agent-loop.js';
 import { startScheduler, stopScheduler } from './scheduler.js';
 import { buildDailyJiraReport } from './daily-report.js';
 import { startPoller } from './poller.js';
+import { listSessions, sessionLabel } from './dsh.js';
 
 let mcp;
 let wsClient;
@@ -116,6 +117,19 @@ async function handleCommand(msg, text) {
 
   if (cmd === '/whoami' || cmd === '/id') {
     await sendText(msg.chatId, `open_id: ${msg.openId}\nchat_id: ${msg.chatId}\nchat_type: ${msg.chatType}`);
+    return true;
+  }
+
+  if (cmd === '/agents' || cmd === '会话' || cmd === 'agents') {
+    const sessions = listSessions();
+    if (!sessions.length) {
+      await sendText(msg.chatId, '当前没有正在运行的 dsh 会话。');
+      return true;
+    }
+    const lines = [`共 ${sessions.length} 个会话在跑：`, ''];
+    for (const s of sessions) lines.push(`· ${sessionLabel(s)}`);
+    lines.push('', '想看某个的进展：说「看下 <目录名> 在干什么」');
+    await sendText(msg.chatId, lines.join('\n'));
     return true;
   }
 

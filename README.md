@@ -1,0 +1,107 @@
+# jack-agent
+
+飞书私聊机器人 → 自研 agent 循环 → 多 agent 委派 → 主动定时推送。
+
+```
+飞书用户 ──私聊──> 飞书开放平台 ──长连接(WebSocket)──> src/index.js
+                                                        │ 去重 / 白名单 / 按会话串行
+                                                        ▼
+                                              proxy agent（总控）
+                                    ┌───────────────┼───────────────┐
+                                 jira            code          reporter
+                          (mcp-atlassian)   (bash/文件)    (整理成报告)
+                                                        │
+                                              回复 ──> 飞书；定时任务 ──> 主动推送
+```
+
+## 运行前提
+
+1. **飞书应用**（自建应用）：
+   - 开启「机器人」能力
+   - 权限：`im:message:send_as_bot`、`im:message.p2p_msg:readonly`（单聊读消息）
+   - 事件与回调 → 订阅方式选 **「使用长连接接收事件」**
+   - 订阅事件 **`im.message.receive_v1`**
+   - 发布版本
+2. **上游 MCP 服务**（本机 systemd）：
+   - `lark-mcp` → `http://127.0.0.1:3001/mcp`
+   - `mcp-atlassian` → `http://127.0.0.1:3002/mcp`
+3. **模型网关**：Anthropic Messages 协议，密钥默认从 `~/.dsh/.credentials.yaml` 的 `CVIAUTO_API_KEY` 兜底读取。
+
+## 配置
+
+```bash
+cp .env.example ~/.config/jack-agent/jack-agent.env
+chmod 600 ~/.config/jack-agent/jack-agent.env
+$EDITOR ~/.config/jack-agent/jack-agent.env
+```
+
+`LARK_APP_ID` / `LARK_APP_SECRET` 会自动从 `~/.config/lark-mcp/lark-mcp.env` 兜底读取。
+
+## 本地验证（不经过飞书）
+
+```bash
+node src/selftest.js                              # 默认跑一次 Jira 查询
+node src/selftest.js "C2600051-2559 卡在哪"        # 自定义任务
+node src/selftest.js --report                     # 生成一次日报（见下）
+```
+
+## 部署
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now jack-agent
+journalctl --user -u jack-agent -f
+```
+
+## 两种收消息通道
+
+| 通道 | 前提 | 延迟 | 备注 |
+|---|---|---|---|
+| 长连接（主） | 开放平台「事件与回调 → 订阅方式 → 使用长连接接收事件」+ 订阅 `im.message.receive_v1` + 发布版本 | ~1s | 能自动发现新会话 |
+| 轮询（兜底） | 只需 `im:message` 读权限（已有） | ≤5s | 只能轮询已知 chat_id |
+
+两者都往同一条 `handleIncoming` 里灌，按 `message_id` 去重，**同时开着不会重复回复**。
+长连接配好后轮询可以留着不动（几乎无成本），也可以 `POLL_ENABLED=0` 关掉。
+
+## 对话指令
+
+| 指令 | 作用 |
+|---|---|
+| `/report` | 立刻生成一次 Jira 日报，不等定时 |
+| `/reset` | 清空本会话上下文 |
+| `/whoami` | 查看 open_id / chat_id |
+| `/help` | 帮助 |
+
+## 目录
+
+```
+src/
+  index.js        入口：事件归一化、命令、串行队列、启动
+  config.js       env 链加载（repo .env → ~/.config/jack-agent → lark-mcp.env）
+  llm.js          Anthropic Messages 客户端（重试/超时）
+  mcp.js          极简 MCP streamable-HTTP 客户端（兼容有状态/无状态两种服务）
+  tools.js        工具目录 + 执行器（bash/文件/委派/Jira 桥接）
+  agents.js       agent 注册表（proxy / jira / code / reporter）
+  agent-loop.js   agent 执行循环（tool_use 多轮 + 子 agent 委派）
+  feishu.js       长连接接入、消息分片发送
+  store.js        sqlite：事件去重 / 会话历史 / kv / 运行记录
+  queue.js        按会话串行队列
+  scheduler.js    每日定时触发
+  daily-report.js Jira 快照 diff + 生成日报
+  selftest.js     不开飞书的本地自检
+```
+
+## 开发约定
+
+- **Commit message 用英文**（标题 + 正文），遵循 Conventional Commits：`feat:` / `fix:` / `refactor:` / `docs:` / `chore:`
+- 改动只在 `src/` 里，改完 `systemctl --user restart jack-agent` 生效
+- 密钥只写在 `~/.config/jack-agent/jack-agent.env`（600），不进仓库
+
+## 设计要点
+
+- **去重**：飞书事件可能重投，`event_id` 落 sqlite 唯一索引，重复直接丢弃。
+- **串行**：同一 chat 严格按序处理，避免「确认」指令和上一个写操作抢跑。
+- **委派**：子 agent 看不到主对话，`delegate` 的任务描述必须自包含（prompt 里已强制）。
+- **写操作**：改 Jira / 改文件必须先向用户说明并等确认（prompt 约束）。
+- **收到即贴表情**：不另发消息，直接在你那条消息上贴 `OnIt`（处理中），完成后换成 `DONE`；失败则只移除。表情是 best-effort，发送失败不影响回复。
+- **日报 diff**：用 sqlite 里的 `jira_snapshot` 做 key 集合与状态差集，新增/变化/消失分开标，不靠模型自己回忆。

@@ -1,0 +1,140 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+
+const HOME = os.homedir();
+const ROOT = path.resolve(import.meta.dirname, '..');
+
+/** Parse a KEY=VALUE / export KEY=VALUE env file, ignoring comments and blanks. */
+function parseEnvFile(text) {
+  const out = {};
+  for (const raw of text.split('\n')) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const m = line.match(/^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/);
+    if (!m) continue;
+    let value = m[2].trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1);
+    }
+    out[m[1]] = value;
+  }
+  return out;
+}
+
+/**
+ * Merge env files in priority order (later files win for keys not already set
+ * in process.env). Reusing lark-mcp's env file keeps the app credentials in a
+ * single place instead of duplicating a secret.
+ */
+function loadEnvChain() {
+  const files = [
+    path.join(ROOT, '.env'),
+    path.join(HOME, '.config/jack-agent/jack-agent.env'),
+    path.join(HOME, '.config/lark-mcp/lark-mcp.env'),
+  ];
+  for (const file of files) {
+    let text;
+    try {
+      text = fs.readFileSync(file, 'utf8');
+    } catch {
+      continue;
+    }
+    for (const [key, value] of Object.entries(parseEnvFile(text))) {
+      if (process.env[key] === undefined) process.env[key] = value;
+    }
+  }
+}
+
+/** dsh keeps the gateway key in its credential store; fall back to it. */
+function readDshCredential(ref) {
+  try {
+    const text = fs.readFileSync(path.join(HOME, '.dsh/.credentials.yaml'), 'utf8');
+    const re = new RegExp(`^\\s*${ref}\\s*:\\s*"?([^"\\n]+)"?\\s*$`, 'm');
+    return re.exec(text)?.[1];
+  } catch {
+    return undefined;
+  }
+}
+
+function csv(value) {
+  return value ? value.split(',').map((s) => s.trim()).filter(Boolean) : [];
+}
+
+loadEnvChain();
+
+const DATA_DIR = path.join(ROOT, 'state');
+fs.mkdirSync(DATA_DIR, { recursive: true });
+
+export const config = {
+  root: ROOT,
+  dataDir: DATA_DIR,
+  /** Default cwd for bash/read/write tools. */
+  workspace: process.env.AGENT_WORKSPACE || path.join(HOME, 'Workspace'),
+
+  feishu: {
+    appId: process.env.LARK_APP_ID,
+    appSecret: process.env.LARK_APP_SECRET,
+  },
+
+  llm: {
+    baseUrl: (process.env.MODEL_BASE_URL || 'https://ai.cviauto.cn/ai/transit').replace(/\/+$/, ''),
+    apiKey: process.env.CVIAUTO_API_KEY || readDshCredential('CVIAUTO_API_KEY'),
+    model: process.env.MODEL_NAME || 'deepseek-v4-flash',
+    maxTokens: Number(process.env.MODEL_MAX_TOKENS || 8192),
+    timeoutMs: Number(process.env.MODEL_TIMEOUT_MS || 300_000),
+  },
+
+  agent: {
+    maxSteps: Number(process.env.AGENT_MAX_STEPS || 12),
+    maxToolResultChars: Number(process.env.AGENT_MAX_TOOL_RESULT || 12_000),
+    historyMessages: Number(process.env.AGENT_HISTORY_MESSAGES || 16),
+    maxDelegateDepth: Number(process.env.AGENT_MAX_DELEGATE_DEPTH || 2),
+  },
+
+  security: {
+    allowedOpenIds: csv(process.env.ALLOWED_OPEN_IDS),
+    /** Only private chats are served unless a chat id is explicitly allowed. */
+    allowedChatIds: csv(process.env.ALLOWED_CHAT_IDS),
+  },
+
+  /** Where proactive notifications (daily report) are delivered. */
+  adminChatId: process.env.ADMIN_CHAT_ID || '',
+
+  schedule: {
+    enabled: process.env.SCHEDULE_ENABLED !== '0',
+    jiraDailyTime: process.env.JIRA_DAILY_TIME || '08:00',
+  },
+
+  ws: { enabled: process.env.WS_ENABLED !== '0' },
+
+  /**
+   * Polling fallback. The tick is fast, but while the long connection is
+   * healthy only every `slowFactor`-th tick actually calls the API — so the
+   * steady-state cost is one request per intervalMs*slowFactor, and a broken
+   * socket degrades to intervalMs instead of waiting a full slow interval.
+   */
+  poll: {
+    enabled: process.env.POLL_ENABLED !== '0',
+    intervalMs: Number(process.env.POLL_INTERVAL_MS || 5000),
+    slowFactor: Number(process.env.POLL_SLOW_FACTOR || 6),
+  },
+
+  mcp: {
+    lark: process.env.MCP_LARK_URL || 'http://127.0.0.1:3001/mcp',
+    atlassian: process.env.MCP_ATLASSIAN_URL || 'http://127.0.0.1:3002/mcp',
+  },
+};
+
+export function assertConfig() {
+  const missing = [];
+  if (!config.feishu.appId) missing.push('LARK_APP_ID');
+  if (!config.feishu.appSecret) missing.push('LARK_APP_SECRET');
+  if (!config.llm.apiKey) missing.push('CVIAUTO_API_KEY');
+  if (missing.length) {
+    throw new Error(`缺少必需配置: ${missing.join(', ')}（可在 .env 或 ~/.config/jack-agent/jack-agent.env 中设置）`);
+  }
+}

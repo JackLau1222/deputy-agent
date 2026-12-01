@@ -116,6 +116,20 @@ src/
 - 改动只在 `src/` 里，改完 `systemctl --user restart jack-agent` 生效
 - 密钥只写在 `~/.config/jack-agent/jack-agent.env`（600），不进仓库
 
+## 需求与回归测试
+
+- **需求台账**：`docs/REQUIREMENTS.md`。每条 `REQ-xxx` 有唯一编号和验收标准，且**必须**对应至少一个测试。
+- **用例**：`tests/*.test.js`，用 Node 自带的 `node:test`，**零新增依赖**。外部 I/O 全部用假实现：MCP 用进程内 HTTP server，转录用临时文件合成多帧 zstd。
+- **覆盖闸门**：`scripts/check-req-coverage.mjs` 校验「需求 ↔ 测试」双向完整，缺任一边直接退出码 1。
+
+```bash
+npm test            # 37 个用例
+npm run check:req   # 需求↔测试双向覆盖
+npm run verify      # 两者都跑（提交前建议）
+```
+
+新增功能或修 bug 的顺序固定为：**先在 `docs/REQUIREMENTS.md` 加一行需求 → 再补一个 `test('[REQ-xxx] …')` → 最后改代码**。
+
 ## 设计要点
 
 - **去重**：飞书事件可能重投，`event_id` 落 sqlite 唯一索引，重复直接丢弃。

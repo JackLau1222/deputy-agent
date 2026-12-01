@@ -78,7 +78,7 @@ function fmtDuration(ms) {
 }
 
 /** Turn the events of one completed turn into a Feishu-friendly message. */
-function buildNotice(session, events, turnEnd) {
+export function buildNotice(session, events, turnEnd) {
   const turn = turnEnd?.data?.turn;
   const inTurn = events.filter((e) => Number(e.seq) <= Number(turnEnd.seq));
   const sameTurn = turn != null ? inTurn.filter((e) => e.data?.turn === turn) : inTurn;
@@ -109,9 +109,7 @@ function buildNotice(session, events, turnEnd) {
   } else {
     lines.push('', '（这一轮没有可见的文字回复）');
   }
-  const full = lines.join('\n');
-  store.setJson(msgKey(session.sessionId), full);
-  return full;
+  return lines.join('\n');
 }
 
 async function tick(sessions, notify) {
@@ -149,6 +147,7 @@ async function tick(sessions, notify) {
     const endings = fresh.filter((e) => e.type === 'turn/end');
     for (const end of endings) {
       const notice = buildNotice(session, events, end);
+      store.setJson(msgKey(session.sessionId), notice);
       log.info(`会话完成通知 → ${sessionLabel(session)}`);
       try {
         await notify(notice);

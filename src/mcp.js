@@ -15,7 +15,7 @@ import { log } from './log.js';
  * several `data:` lines — using `.`/`$` against a raw `\r` would silently match
  * nothing, so normalise the line breaks first and accumulate per event block.
  */
-function parseSseEvents(text) {
+export function parseSseEvents(text) {
   const events = [];
   let data = [];
   const flush = () => {

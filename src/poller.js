@@ -16,7 +16,7 @@ const LOOKBACK_MS = 10 * 60 * 1000;
 
 const seenKey = (chatId) => `poll:last_seen:${chatId}`;
 
-function toMessage(item) {
+export function toMessage(item) {
   return {
     messageId: item.message_id,
     chatId: item.chat_id,
@@ -53,11 +53,7 @@ async function pollChat(chatId, onMessage) {
     lastSeen = Date.now() - LOOKBACK_MS;
   }
 
-  const fresh = items
-    .map(toMessage)
-    .filter((m) => m.senderType === 'user' && m.createTime > lastSeen)
-    .sort((a, b) => a.createTime - b.createTime);
-
+  const fresh = pickFreshMessages(items, lastSeen);
   if (!fresh.length) return; // nothing new → no agent run, no token spend
 
   for (const msg of fresh) {
@@ -70,6 +66,14 @@ async function pollChat(chatId, onMessage) {
 
   const newest = Math.max(...fresh.map((m) => m.createTime));
   store.setJson(seenKey(chatId), Math.max(newest, lastSeen));
+}
+
+/** Messages from the user that are newer than `lastSeen`, oldest first. */
+export function pickFreshMessages(items, lastSeen) {
+  return items
+    .map(toMessage)
+    .filter((m) => m.senderType === 'user' && m.createTime > lastSeen)
+    .sort((a, b) => a.createTime - b.createTime);
 }
 
 export function startPoller({

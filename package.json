@@ -7,7 +7,11 @@
   "main": "src/index.js",
   "scripts": {
     "start": "node src/index.js",
-    "dev": "node --watch src/index.js"
+    "dev": "node --watch src/index.js",
+    "test": "node --test",
+    "test:watch": "node --watch --test tests/",
+    "check:req": "node scripts/check-req-coverage.mjs",
+    "verify": "npm run check:req && npm test"
   },
   "dependencies": {
     "@larksuiteoapi/node-sdk": "^1.30.0"

@@ -10,6 +10,20 @@ const statusName = (issue) => issue?.status?.name ?? '(无状态)';
 const pad = (n) => String(n).padStart(2, '0');
 const ymd = (d = new Date()) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 
+/**
+ * Compare today's issue list against the stored key→status snapshot.
+ * Pure so the three-way classification can be tested without Jira.
+ */
+export function diffSnapshot(issues, prevKeys = {}) {
+  const current = Object.fromEntries(issues.map((i) => [i.key, statusName(i)]));
+  const added = issues.filter((i) => !(i.key in prevKeys));
+  const changed = issues
+    .filter((i) => i.key in prevKeys && prevKeys[i.key] !== statusName(i))
+    .map((i) => ({ key: i.key, summary: i.summary, from: prevKeys[i.key], to: statusName(i) }));
+  const resolved = Object.keys(prevKeys).filter((k) => !(k in current));
+  return { current, added, changed, resolved };
+}
+
 function daysSince(dateText) {
   if (!dateText) return null;
   // Jira returns "2026-11-30 16:08:37 CST"; normalise to ISO before parsing.
@@ -53,13 +67,7 @@ export async function buildDailyJiraReport({ mcp, sendText, chatId }) {
 
   const snapshot = store.getJson(SNAPSHOT_KEY, { keys: {} });
   const prevKeys = snapshot.keys ?? {};
-  const current = Object.fromEntries(issues.map((i) => [i.key, statusName(i)]));
-
-  const added = issues.filter((i) => !(i.key in prevKeys));
-  const changed = issues
-    .filter((i) => i.key in prevKeys && prevKeys[i.key] !== statusName(i))
-    .map((i) => ({ key: i.key, summary: i.summary, from: prevKeys[i.key], to: statusName(i) }));
-  const resolved = Object.keys(prevKeys).filter((k) => !(k in current));
+  const { current, added, changed, resolved } = diffSnapshot(issues, prevKeys);
 
   const facts = issues.map((i) => {
     const age = daysSince(i.updated);

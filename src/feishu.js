@@ -19,7 +19,7 @@ export function getClient() {
 
 /** Feishu caps a single text message well above this, but long walls of text
  *  render badly; split on line boundaries so nothing is cut mid-sentence. */
-function splitText(text, limit = 3200) {
+export function splitText(text, limit = 3200) {
   const s = String(text ?? '').trim();
   if (!s) return ['（空消息）'];
   if (s.length <= limit) return [s];

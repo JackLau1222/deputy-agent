@@ -1,0 +1,33 @@
+# 需求与回归基线
+
+每条需求有唯一 `REQ-xxx` 编号，**至少对应一个测试**；测试名里带 `[REQ-xxx]` 前缀。
+`npm test` 会跑用例，`npm run check:req` 会校验「需求 ↔ 测试」双向覆盖（缺一边就报错）。
+
+新增功能或修 bug 时：先在这里加一行需求 → 再补一个带该编号的测试 → 最后写代码。
+
+| 编号 | 需求 | 验收标准 |
+|---|---|---|
+| REQ-001 | MCP 响应必须能解析 SSE | 支持 `\r\n` 行尾、`data:` 前缀、单事件跨多行 data；多事件时取最后一个；空响应不抛错 |
+| REQ-002 | MCP 客户端同时适配有状态与无状态服务 | 有状态服务：`initialize` 下发 `mcp-session-id`，后续请求必须回传；无状态服务：不带该头也能跑通；两者都能列出工具并取回 `tools/call` 的文本 |
+| REQ-003 | 同一条飞书事件不得重复处理 | 相同 `event_id`/`message_id` 第二次进入 `markEvent` 返回 false；不同 id 各自独立 |
+| REQ-004 | 会话历史按对话轮次存取且有序 | `history()` 返回最近 N 条且为时间正序；`clearHistory` 后为空 |
+| REQ-005 | 轮询只处理游标之后的新消息 | 过滤掉 `createTime <= lastSeen` 的、以及非用户发送的消息；结果按时间升序 |
+| REQ-006 | 会话定位支持 id 前缀与 cwd 片段 | 唯一匹配命中；多匹配返回候选并报歧义；无匹配报错；无会话时提示 |
+| REQ-007 | 转录是多帧 zstd，必须能读到尾部 | 合成多帧文件后，`frames=N` 只解最后 N 帧；不因「只能读首帧」而丢失最新事件 |
+| REQ-008 | 会话每轮完成要生成可读通知 | 通知包含工作目录、完成时间、工具调用数、最后的助手正文；非正常结束标 ⚠️ |
+| REQ-009 | Jira 日报必须区分新增 / 状态变化 / 消失 | 三者分类正确，`current` 反映最新状态映射 |
+| REQ-010 | 长回复按行切分且不丢字符 | 拼接结果等于原文；单行超长时硬切；空文本给出占位 |
+| REQ-011 | 环境变量文件解析 | 忽略注释/空行，支持 `export` 前缀与引号包裹，不覆盖已存在的变量优先级语义由调用方保证 |
+
+## 测试与需求的映射
+
+| 编号 | 测试文件 |
+|---|---|
+| REQ-001 / REQ-002 | `tests/mcp.test.js` |
+| REQ-003 / REQ-004 | `tests/store.test.js` |
+| REQ-005 | `tests/poller.test.js` |
+| REQ-006 / REQ-007 | `tests/dsh.test.js` |
+| REQ-008 | `tests/watcher.test.js` |
+| REQ-009 | `tests/report.test.js` |
+| REQ-010 | `tests/feishu.test.js` |
+| REQ-011 | `tests/config.test.js` |

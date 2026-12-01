@@ -6,7 +6,7 @@ const HOME = os.homedir();
 const ROOT = path.resolve(import.meta.dirname, '..');
 
 /** Parse a KEY=VALUE / export KEY=VALUE env file, ignoring comments and blanks. */
-function parseEnvFile(text) {
+export function parseEnvFile(text) {
   const out = {};
   for (const raw of text.split('\n')) {
     const line = raw.trim();

@@ -72,8 +72,7 @@ export function listSessions() {
 }
 
 /** Resolve a user-supplied reference (id prefix, cwd fragment) to one session. */
-export function resolveSession(ref) {
-  const sessions = listSessions();
+export function resolveSession(ref, sessions = listSessions()) {
   if (!sessions.length) return { error: '当前没有正在运行的 dsh 会话' };
   if (!ref) return { error: '需要指定会话', sessions };
 
@@ -108,9 +107,14 @@ export function transcriptPath(sessionId) {
  * parsed events, oldest first. Frames are independent, so this avoids
  * decompressing megabytes of history just to see the latest activity.
  */
-export function readTailEvents(sessionId, { frames = 16, maxBytes = MAX_READ_BYTES } = {}) {
-  const file = transcriptPath(sessionId);
+export function readTailEvents(sessionId, opts = {}) {
+  const file = opts.file ?? transcriptPath(sessionId);
   if (!file) return { error: '找不到该会话的转录文件' };
+  return readTailFromFile(file, opts);
+}
+
+/** Same as {@link readTailEvents} but takes an explicit transcript path. */
+export function readTailFromFile(file, { frames = 16, maxBytes = MAX_READ_BYTES } = {}) {
 
   let buf;
   try {

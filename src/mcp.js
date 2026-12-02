@@ -70,7 +70,19 @@ export class McpClient {
     this.nextId = 1;
   }
 
-  async #request(payload, { expectResponse = true } = {}) {
+  /**
+   * The server keeps sessions in memory and evicts idle ones. A long-lived
+   * client that never re-initialises then gets `404 Session not found` — which
+   * is what silently killed the 2026-12-02 08:00 Jira digest after the session
+   * had been idle overnight. Recover by re-initialising and retrying once.
+   */
+  #sessionLost(res, body) {
+    if (res.status !== 404) return false;
+    const text = `${body?.error?.message ?? ''} ${JSON.stringify(body ?? '')}`;
+    return /session/i.test(text);
+  }
+
+  async #request(payload, { expectResponse = true, allowReinit = true } = {}) {
     const headers = {
       'content-type': 'application/json',
       accept: 'application/json, text/event-stream',
@@ -86,6 +98,13 @@ export class McpClient {
 
     const { body, sessionId } = await readRpcResponse(res);
     if (sessionId) this.sessionId = sessionId;
+
+    if (allowReinit && this.#sessionLost(res, body)) {
+      log.warn(`MCP[${this.name}] 会话已失效，重新初始化后重试`);
+      this.sessionId = undefined;
+      await this.init();
+      return this.#request(payload, { expectResponse, allowReinit: false });
+    }
 
     if (!res.ok) {
       throw new Error(`[${this.name}] HTTP ${res.status}: ${JSON.stringify(body).slice(0, 300)}`);
@@ -106,10 +125,10 @@ export class McpClient {
         capabilities: {},
         clientInfo: { name: 'deputy-agent', version: '0.1.0' },
       },
-    });
+    }, { allowReinit: false });
     await this.#request(
       { jsonrpc: '2.0', method: 'notifications/initialized' },
-      { expectResponse: false },
+      { expectResponse: false, allowReinit: false },
     );
     const listed = await this.#request({
       jsonrpc: '2.0',

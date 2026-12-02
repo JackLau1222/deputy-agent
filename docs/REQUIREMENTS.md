@@ -18,6 +18,8 @@
 | REQ-009 | Jira 日报必须区分新增 / 状态变化 / 消失 | 三者分类正确，`current` 反映最新状态映射 |
 | REQ-010 | 长回复按行切分且不丢字符 | 拼接结果等于原文；单行超长时硬切；空文本给出占位 |
 | REQ-011 | 环境变量文件解析 | 忽略注释/空行，支持 `export` 前缀与引号包裹，不覆盖已存在的变量优先级语义由调用方保证 |
+| REQ-012 | MCP 会话失效必须自愈 | 服务端返回 404 `Session not found` 时，客户端重新 `initialize` 并**重试原请求一次**；不得把失败直接抛给业务 |
+| REQ-013 | 定时任务失败必须告警 | 日报生成失败要往会话推一条带失败原因的提示，不能静默；没有可投递会话时返回 `no-chat` 而不假装成功 |
 
 ## 测试与需求的映射
 
@@ -31,3 +33,5 @@
 | REQ-009 | `tests/report.test.js` |
 | REQ-010 | `tests/feishu.test.js` |
 | REQ-011 | `tests/config.test.js` |
+| REQ-012 | `tests/mcp.test.js` |
+| REQ-013 | `tests/daily-job.test.js` |

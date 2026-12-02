@@ -7,6 +7,7 @@ import { enqueue } from './queue.js';
 import { runAgent } from './agent-loop.js';
 import { startScheduler, stopScheduler } from './scheduler.js';
 import { buildDailyJiraReport } from './daily-report.js';
+import { createDailyReportJob } from './daily-job.js';
 import { startPoller } from './poller.js';
 import { listSessions, sessionLabel, resolveSession } from './dsh.js';
 import { startWatcher, addWatch, removeWatch, watchedSessions } from './watcher.js';
@@ -274,17 +275,6 @@ async function onWsEvent(raw) {
 /* ------------------------------------------------------------------ *
  * Scheduled job
  * ------------------------------------------------------------------ */
-async function runDailyReport() {
-  const chatId = config.adminChatId || store.getJson('last_chat_id');
-  if (!chatId) {
-    log.warn('没有可投递的会话（先和机器人说一句话，或设置 ADMIN_CHAT_ID），跳过日报');
-    return;
-  }
-  const { text, stats } = await buildDailyJiraReport({ mcp, sendText, chatId });
-  await sendText(chatId, text);
-  log.info('Jira 日报已发送', JSON.stringify(stats));
-}
-
 /* ------------------------------------------------------------------ *
  * Bootstrap
  * ------------------------------------------------------------------ */
@@ -313,6 +303,11 @@ async function main() {
     onMessage: (m) => handleIncoming(m, 'poll'),
     chats: knownChats(),
     isPrimaryHealthy: () => isWsHealthy(wsClient),
+  });
+  const runDailyReport = createDailyReportJob({
+    buildReport: ({ chatId }) => buildDailyJiraReport({ mcp, sendText, chatId }),
+    sendText,
+    resolveChatId: () => config.adminChatId || store.getJson('last_chat_id'),
   });
   startScheduler(runDailyReport);
 

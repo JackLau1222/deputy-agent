@@ -160,3 +160,63 @@ test('[REQ-002] 服务端返回 RPC 错误时抛出可读异常', async () => {
     server.close();
   }
 });
+
+
+test('[REQ-012] 会话被服务端淘汰后自动重新初始化并重试', async () => {
+  let validSession = null;
+  let initCount = 0;
+  let expireNext = false;
+
+  const { server, url } = await listen(async (req, res) => {
+    const body = await readBody(req);
+
+    if (body.method === 'initialize') {
+      initCount += 1;
+      validSession = `sess-${initCount}`;
+      res.setHeader('mcp-session-id', validSession);
+      return sse(res, { jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-06-18' } });
+    }
+    if (body.method === 'notifications/initialized') {
+      res.writeHead(202);
+      return res.end();
+    }
+
+    // Simulate the server evicting an idle session.
+    if (expireNext) {
+      expireNext = false;
+      validSession = 'sess-evicted';
+    }
+
+    if (req.headers['mcp-session-id'] !== validSession) {
+      res.writeHead(404, { 'content-type': 'application/json' });
+      return res.end(
+        JSON.stringify({ jsonrpc: '2.0', id: 'server-error', error: { code: -32600, message: 'Session not found' } }),
+      );
+    }
+    if (body.method === 'tools/list') {
+      return sse(res, { jsonrpc: '2.0', id: body.id, result: { tools: TOOLS } });
+    }
+    if (body.method === 'tools/call') {
+      return sse(res, {
+        jsonrpc: '2.0',
+        id: body.id,
+        result: { content: [{ type: 'text', text: `ok:${body.params.name}` }] },
+      });
+    }
+    res.writeHead(404).end();
+  });
+
+  try {
+    const client = await new McpClient({ name: 'recover', url }).init();
+    assert.equal(client.sessionId, 'sess-1');
+
+    expireNext = true; // the next request will hit a dead session
+    const out = await client.callTool('alpha', {});
+
+    assert.equal(out.text, 'ok:alpha', '重试后应成功而不是抛错');
+    assert.equal(initCount, 2, '应重新 initialize 一次');
+    assert.equal(client.sessionId, 'sess-2', '会话 id 应更新');
+  } finally {
+    server.close();
+  }
+});

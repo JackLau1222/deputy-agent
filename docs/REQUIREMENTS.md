@@ -21,6 +21,7 @@
 | REQ-012 | MCP 会话失效必须自愈 | 服务端返回 404 `Session not found` 时，客户端重新 `initialize` 并**重试原请求一次**；不得把失败直接抛给业务 |
 | REQ-013 | 定时任务失败必须告警 | 日报生成失败要往会话推一条带失败原因的提示，不能静默；没有可投递会话时返回 `no-chat` 而不假装成功 |
 | REQ-014 | 一条命令在 herdr 里新开 agent 跑独立任务 | 创建独立 tab/分屏 → 启动 dsh → 等到 herdr 识别出 agent 才投递任务；agent 名字符合 `[a-z][a-z0-9_-]{0,31}`，非法名要报错；任务文本压成单行（`pane run` 每个换行都是一次回车） |
+| REQ-015 | `/new` 直接派活，不经过大模型 | 从聊天命令解析出任务 / `--cwd` / `--name` / `--split` 并直接调 `spawn_agent`；缺任务、缺参数、未知参数都要明确报错而不是瞎猜 |
 
 ## 测试与需求的映射
 
@@ -37,3 +38,4 @@
 | REQ-012 | `tests/mcp.test.js` |
 | REQ-013 | `tests/daily-job.test.js` |
 | REQ-014 | `tests/spawn.test.js` |
+| REQ-015 | `tests/spawn.test.js` |

@@ -11,6 +11,8 @@ import { createDailyReportJob } from './daily-job.js';
 import { startPoller } from './poller.js';
 import { listSessions, sessionLabel, resolveSession } from './dsh.js';
 import { startWatcher, addWatch, removeWatch, watchedSessions } from './watcher.js';
+import { parseSpawnArgs, SPAWN_USAGE } from './spawn-command.js';
+import { runTool } from './tools.js';
 
 let mcp;
 let wsClient;
@@ -123,6 +125,55 @@ async function handleCommand(msg, text) {
   }
 
   const parts = text.trim().split(/\s+/);
+  const spawnHead = (parts[0] || '').toLowerCase();
+
+  if (spawnHead === '/new' || spawnHead === '新开') {
+    const rest = parts.slice(1).join(' ');
+    const parsed = parseSpawnArgs(rest);
+    if (parsed.error) {
+      await sendText(msg.chatId, `${parsed.error}\n\n${SPAWN_USAGE}`);
+      return true;
+    }
+
+    await sendText(
+      msg.chatId,
+      `好的，正在 herdr 起一个 agent 跑：${parsed.task.slice(0, 80)}\n约 20 秒起好，好了我再发你 pane。`,
+    );
+
+    // Fire and forget: the spawn takes ~20s and must not block the queue.
+    runTool('spawn_agent', parsed, { chatId: msg.chatId })
+      .then(async (res) => {
+        if (res?.ok) {
+          const lines = [
+            `✅ 已起好：${res.name}`,
+            `pane ${res.paneId}${res.tabId ? ` · tab ${res.tabId}` : ''}`,
+            res.cwd ? `目录 ${res.cwd}` : '目录 (herdr 默认)',
+            '',
+            `看进展：herdr agent get ${res.paneId}`,
+            `跑完后我会收到通知（自动监听已生效）`,
+          ];
+          await sendText(msg.chatId, lines.join('\n'));
+          try {
+            const { listSessions } = await import('./dsh.js');
+            const { addWatch } = await import('./watcher.js');
+            const live = listSessions().find((s) => s.cwd && res.cwd && s.cwd === res.cwd);
+            if (live) addWatch(live);
+          } catch {
+            /* watching is best-effort */
+          }
+        } else {
+          await sendText(msg.chatId, `❌ 起 agent 失败：${res?.error ?? '未知错误'}`);
+        }
+      })
+      .catch((err) => {
+        log.error('/new 执行失败:', err?.stack ?? err);
+        sendText(msg.chatId, `❌ 起 agent 失败：${err?.message ?? err}`).catch(() => {});
+      });
+
+    return true;
+  }
+
+
   const head = (parts[0] || '').toLowerCase();
 
   if (head === '/watch' || head === '盯' || head === '/unwatch' || head === '别盯') {
@@ -196,6 +247,8 @@ async function handleCommand(msg, text) {
       [
         '我支持这些用法：',
         '· 直接说需求，例如「查一下我未解决的 Jira 问题」「C2600051-2559 卡在哪」',
+        '· /agents —— 列出本机正在跑的 agent 会话',
+        '· /new <任务> —— 在 herdr 新开一个 agent 跑这项任务',
         '· /report —— 立刻生成一次 Jira 日报（不等定时）',
         '· /reset —— 清空本会话上下文',
         '· /watch <目录名> —— 盯住某个会话，它跑完一轮就推消息给你',

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { sanitizeName, flattenTask } from '../scripts/spawn-agent.mjs';
+import { parseSpawnArgs } from '../src/spawn-command.js';
 
 /* ------------------------------ REQ-014 ------------------------------ */
 
@@ -23,4 +24,42 @@ test('[REQ-014] 任务文本压成单行（pane run 每个换行都会回车）'
 test('[REQ-014] 空白任务归一为空串，交给调用方判断', () => {
   assert.equal(flattenTask('   \n\t\n '), '');
   assert.equal(flattenTask(undefined), '');
+});
+
+/* ------------------------------ REQ-015 ------------------------------ */
+
+test('[REQ-015] /new 解析任务与可选参数', () => {
+  assert.deepEqual(parseSpawnArgs('把 docs 补上'), {
+    task: '把 docs 补上',
+    cwd: '',
+    name: '',
+    split: false,
+  });
+
+  assert.deepEqual(parseSpawnArgs('--cwd ~/VQC0901 --name build-check --split 跑一遍构建'), {
+    task: '跑一遍构建',
+    cwd: '~/VQC0901',
+    name: 'build-check',
+    split: true,
+  });
+});
+
+test('[REQ-015] 短选项同样可用', () => {
+  const parsed = parseSpawnArgs('-c /tmp -n quick -s 跑一下');
+  assert.equal(parsed.cwd, '/tmp');
+  assert.equal(parsed.name, 'quick');
+  assert.equal(parsed.split, true);
+  assert.equal(parsed.task, '跑一下');
+});
+
+test('[REQ-015] 缺任务 / 缺参数 / 未知参数都要报错', () => {
+  assert.match(parseSpawnArgs('').error, /缺任务描述/);
+  assert.match(parseSpawnArgs('   ').error, /缺任务描述/);
+  assert.match(parseSpawnArgs('--cwd').error, /缺参数/);
+  assert.match(parseSpawnArgs('--nope 任务').error, /未知参数/);
+});
+
+test('[REQ-015] 任务里的中文与多词完整保留', () => {
+  const parsed = parseSpawnArgs('把  VQC0901   的  design 文档  补齐');
+  assert.equal(parsed.task, '把 VQC0901 的 design 文档 补齐');
 });

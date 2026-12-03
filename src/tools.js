@@ -308,10 +308,9 @@ export const TOOL_DEFS = {
     },
     async run(input, ctx) {
       const script = path.join(config.root, 'scripts', 'spawn-agent.mjs');
-      const args = [script, String(input.task)];
-
-      const looksLikeTask = !input.cwd;
-      if (looksLikeTask) args.push('--json');
+      // --json is unconditional: without it the script prints human text and
+      // the caller loses the pane id it needs to follow up.
+      const args = [script, String(input.task), '--json'];
       if (input.cwd) args.push('--cwd', input.cwd);
       if (input.name) args.push('--name', input.name);
       if (input.split) args.push('--split');

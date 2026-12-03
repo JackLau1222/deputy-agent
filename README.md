@@ -81,6 +81,27 @@ journalctl --user -u deputy-agent -f
 
 会话用 **id 前缀**（`d0d1748a`）或**工作目录片段**（`herdr`、`cameraservice`）指代；片段匹配到多个会列出候选让你选。
 
+## 在 herdr 里开新 agent 跑任务
+
+```bash
+node scripts/spawn-agent.mjs "把 docs/design 补上 platform 层说明"
+node scripts/spawn-agent.mjs "跑一遍构建" --cwd ~/Workspace/herdr --split
+node scripts/spawn-agent.mjs "..." --name build-check --wait   # 等它跑完并打印尾部输出
+```
+
+链路（实测 herdr 0.9.5 + dsh-tui）：
+
+```
+tab create / pane split → pane run <pane> "dsh dsh-tui" → 等 herdr 识别出 agent
+→ agent rename → pane run <pane> "<task>"
+```
+
+**为什么不直接用 `herdr agent start/prompt`**：`agent start --kind` 的取值里没有 `dsh-tui`；而 `agent prompt` 对非 `agent start` 拉起的 agent 会报 `not an active named agent`。所以走 pane 层原语绕开 agent 生命周期授权。
+
+起一个 agent 大约 20 秒（要等 dsh TUI 起来并被 herdr 识别），所以是"投递后立即返回"的异步模型，用 `herdr agent get <pane>` 看进展。
+
+飞书里也能用：说「新开一个 agent 去跑 XXX」，bot 会调用 `spawn_agent` 工具做同样的事。
+
 ## 对话指令
 
 | 指令 | 作用 |

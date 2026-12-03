@@ -1,4 +1,4 @@
-import { exec } from 'node:child_process';
+import { exec, spawnSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { config } from './config.js';
@@ -288,6 +288,50 @@ export const TOOL_DEFS = {
         }
       }
       return { ...res, watching, session: { id: s.sessionId.slice(0, 8), cwd: s.cwd } };
+    },
+  },
+
+  /* ---- 在 herdr 里开新 agent 跑独立任务 ---- */
+  spawn_agent: {
+    name: 'spawn_agent',
+    description:
+      '在 herdr 里新开一个 agent（独立 tab 或分屏），让它单独跑一项任务，不占用当前会话。任务必须自包含——新 agent 看不到你和用户的对话。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        task: { type: 'string', description: '自包含的任务描述' },
+        cwd: { type: 'string', description: '工作目录；默认沿用当前 pane 的目录' },
+        name: { type: 'string', description: 'agent 名字（小写字母开头，可含数字/-/_），默认 spawn-时分秒' },
+        split: { type: 'boolean', description: 'true=在当前 pane 分屏；默认新开一个 tab' },
+      },
+      required: ['task'],
+    },
+    async run(input, ctx) {
+      const script = path.join(config.root, 'scripts', 'spawn-agent.mjs');
+      const args = [script, String(input.task)];
+
+      const looksLikeTask = !input.cwd;
+      if (looksLikeTask) args.push('--json');
+      if (input.cwd) args.push('--cwd', input.cwd);
+      if (input.name) args.push('--name', input.name);
+      if (input.split) args.push('--split');
+
+      const home = process.env.HOME ?? '';
+      const env = { ...process.env, PATH: `${home}/.local/bin:${process.env.PATH ?? ''}` };
+      const res = spawnSync(process.execPath, args, { encoding: 'utf8', env, timeout: 300_000 });
+
+      const stdout = (res.stdout ?? '').trim();
+      if (res.error) return { ok: false, error: `启动失败：${res.error.message}` };
+      if (res.status !== 0) {
+        return { ok: false, error: (res.stderr || stdout || `exit ${res.status}`).slice(-600) };
+      }
+      try {
+        const parsed = JSON.parse(stdout.split('\n').filter(Boolean).at(-1));
+        log.info(`spawn_agent → ${parsed.paneId} (${parsed.cwd})`);
+        return parsed;
+      } catch {
+        return { ok: true, raw: stdout.slice(-600) };
+      }
     },
   },
 

@@ -102,6 +102,38 @@ tab create / pane split → pane run <pane> "dsh dsh-tui" → 等 herdr 识别�
 
 飞书里也能用：说「新开一个 agent 去跑 XXX」，bot 会调用 `spawn_agent` 工具做同样的事。
 
+## 自改：让机器人改自己的源码
+
+```
+/selfedit 在 /agents 的输出里加上 pid
+   → 改代码（code 子 agent）
+   → 策略校验（路径白名单 / 文件数 / 行数 / 频率）
+   → npm run verify
+   → git commit（本地）
+   → 回你「验证通过，要生效请回 /selfedit confirm」
+
+/selfedit confirm   → 重启生效，几秒后自己汇报结果
+/selfedit status    → 最近的自改记录
+/selfedit on | off  → 开关
+```
+
+**默认不自动重启**——改完先给你看 diff 摘要，确认了才换版本。
+
+### 安全边界
+
+| 项 | 规则 |
+|---|---|
+| 可改路径 | `src/` `tests/` `docs/` `scripts/` |
+| 禁改 | `package.json`、`package-lock.json`、`.env*`、`README.md`、systemd unit、`.git` |
+| 单次规模 | ≤10 文件 / ≤400 行 / 每小时 ≤3 次 |
+| 失败处理 | verify 不过 → 还原工作区 + 存补丁到 `state/selfedit/`，不动线上 |
+| 重启失败 | 25s 内没看到健康启动 → `git reset --hard` 回滚再重启 |
+| 崩溃循环 | 2 分钟内 3 次起不健康 → 自动关闭自改并告警 |
+
+### 为什么重启要交给外部进程
+
+机器人没法汇报自己的重启——它就是被重启的那个。所以 `confirm` 会 `systemd-run` 拉起一个**脱离 bot 的 updater**：它重启服务、轮询 sqlite 里的 `boots.healthy_at`（新进程自己写完健康标记），成功就标记 `applied`，超时就 `git reset --hard` 回滚。下一次启动时 bot 读结果并推消息。
+
 ## 对话指令
 
 | 指令 | 作用 |

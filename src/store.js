@@ -103,6 +103,9 @@ export function createStore(dbPath, historyLimit = () => config.agent.historyMes
     bootHealthy: db.prepare('UPDATE boots SET healthy_at = ? WHERE id = ?'),
     bootLatest: db.prepare('SELECT * FROM boots ORDER BY id DESC LIMIT 1'),
     bootCountSince: db.prepare('SELECT count(*) AS c FROM boots WHERE started_at >= ?'),
+    bootUnhealthySince: db.prepare(
+      'SELECT count(*) AS c FROM boots WHERE started_at >= ? AND healthy_at IS NULL',
+    ),
 
     runFinish: db.prepare(
       'UPDATE runs SET status = ?, reply = ?, tokens_in = ?, tokens_out = ?, ended_at = ? WHERE id = ?',
@@ -210,6 +213,11 @@ export function createStore(dbPath, historyLimit = () => config.agent.historyMes
 
     countBootsSince(sinceMs) {
       return Number(stmts.bootCountSince.get(sinceMs)?.c ?? 0);
+    },
+
+    /** Boots that never reported healthy — the real crash-loop signal. */
+    countUnhealthyBootsSince(sinceMs) {
+      return Number(stmts.bootUnhealthySince.get(sinceMs)?.c ?? 0);
     },
 
     close() {

@@ -440,11 +440,14 @@ async function main() {
     log.warn('ALLOWED_OPEN_IDS 未配置：当前会接受任意私聊用户。建议补上白名单。');
   }
 
-  const bootId = store.recordBoot({ pid: process.pid, version: headCommit() });
-  if (store.countBootsSince(Date.now() - 60_000) >= 3) {
-    log.error('启动风暴：60 秒内多次启动，已关闭自改并保留现场');
+  // A boot that never marked itself healthy is the real crash signal; ordinary
+  // restarts (updates, reboots) always reach the healthy mark and must not
+  // trip this.
+  if (store.countUnhealthyBootsSince(Date.now() - 120_000) >= 3) {
+    log.error('启动风暴：2 分钟内 3 次没能起健康，已关闭自改并保留现场');
     store.setJson('selfedit:enabled', false);
   }
+  const bootId = store.recordBoot({ pid: process.pid, version: headCommit() });
 
   mcp = await connectAll(config.mcp);
   if (config.ws.enabled) {
@@ -479,16 +482,27 @@ async function main() {
   log.info(`deputy-agent 就绪（boot #${bootId}）`);
 
   // Report how the last self-edit ended — success or automatic rollback.
-  for (const rec of store.pendingSelfeditNotices()) {
-    const target = config.adminChatId || store.getJson('last_chat_id');
-    const applied = rec.status === 'applied';
-    const text = applied
-      ? `✅ 自改 #${rec.id} 已生效\n版本 ${rec.head_after ?? '?'}\n${rec.diff_stat ?? ''}`
-      : `⚠️ 自改 #${rec.id} 已回滚\n新版本没能在 25 秒内起来，已退回 ${rec.head_before}\n改动留在 state/selfedit/ 的补丁里`;
-    Promise.resolve(target ? sendText(target, text) : null)
-      .then(() => store.markSelfeditNotified(rec.id))
-      .catch((err) => log.warn('自改结果上报失败:', err?.message ?? err));
-  }
+  // The updater flips the status only after it has seen our healthy boot, so
+  // the first pass can legitimately find nothing; keep checking briefly.
+  const announced = new Set();
+  const reportPending = () => {
+    for (const rec of store.pendingSelfeditNotices()) {
+      if (announced.has(rec.id)) continue;
+      const target = config.adminChatId || store.getJson('last_chat_id');
+      if (!target) return;
+      announced.add(rec.id);
+      const applied = rec.status === 'applied';
+      const text = applied
+        ? `✅ 自改 #${rec.id} 已生效\n版本 ${rec.head_after ?? '?'}\n${rec.diff_stat ?? ''}`
+        : `⚠️ 自改 #${rec.id} 已回滚\n新版本没能在 25 秒内起来，已退回 ${rec.head_before}\n改动留在 state/selfedit/ 的补丁里`;
+      sendText(target, text)
+        .then(() => store.markSelfeditNotified(rec.id))
+        .catch((err) => log.warn('自改结果上报失败:', err?.message ?? err));
+    }
+  };
+  reportPending();
+  setTimeout(reportPending, 4000);
+  setTimeout(reportPending, 10_000).unref?.();
 }
 
 for (const sig of ['SIGINT', 'SIGTERM']) {

@@ -27,3 +27,18 @@ export function clip(text, max = 400) {
   const tail = max - head;
   return `${s.slice(0, head)}\n…[省略 ${s.length - max} 字]…\n${s.slice(-tail)}`;
 }
+
+/**
+ * 本模块对外导出（public API）：
+ *
+ * - `log`：全局日志对象，提供 `info` / `warn` / `error` / `debug` 四个方法。
+ *   每条日志会自动加上 `[YYYY-MM-DD HH:mm:ss] [LEVEL]` 前缀，并分别走
+ *   `console.log` / `console.warn` / `console.error` 输出；`debug` 仅在
+ *   环境变量 `AGENT_DEBUG === '1'` 时才打印，其余情况静默。
+ * - `clip(text, max = 400)`：辅助函数（非 log 对象成员），用于把过长的
+ *   文本截断成「头部 70% + 省略提示 + 尾部 30%」，方便写日志时收敛体积。
+ *
+ * 用法：`import { log } from './log.js'; log.info('hello', { a: 1 });`
+ * 注意：`log` 是无状态共享实例，不提供日志级别切换或文件落盘能力，逻辑保持
+ * 现有实现不变，此处仅作说明。
+ */

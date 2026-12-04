@@ -13,6 +13,7 @@ import { listSessions, sessionLabel, resolveSession } from './dsh.js';
 import { startWatcher, addWatch, removeWatch, watchedSessions } from './watcher.js';
 import { parseSpawnArgs, SPAWN_USAGE } from './spawn-command.js';
 import { runTool } from './tools.js';
+import { startSelfEdit, confirmSelfEdit, headCommit } from './selfedit/run.js';
 
 let mcp;
 let wsClient;
@@ -126,6 +127,98 @@ async function handleCommand(msg, text) {
 
   const parts = text.trim().split(/\s+/);
   const spawnHead = (parts[0] || '').toLowerCase();
+
+  if (spawnHead === '/selfedit' || spawnHead === '/se') {
+    const args = parts.slice(1);
+    const sub = (args[0] || '').toLowerCase();
+    const enabledNow = store.getJson('selfedit:enabled', config.selfedit.enabled);
+
+    if (sub === 'status') {
+      const rows = store.listSelfedit(8);
+      if (!rows.length) {
+        await sendText(msg.chatId, '还没有自改记录。');
+        return true;
+      }
+      const lines = [`自改开关：${enabledNow ? '开' : '关'}`, ''];
+      for (const r of rows) {
+        lines.push(`#${r.id} ${String(r.status).padEnd(16)} ${String(r.request).slice(0, 34)}  ${r.diff_stat ?? ''}`);
+      }
+      await sendText(msg.chatId, lines.join('\n'));
+      return true;
+    }
+
+    if (sub === 'on' || sub === 'off') {
+      store.setJson('selfedit:enabled', sub === 'on');
+      await sendText(msg.chatId, `自改已${sub === 'on' ? '开启' : '关闭'}。`);
+      return true;
+    }
+
+    if (sub === 'confirm') {
+      const explicit = Number(args[1]);
+      const rec = Number.isInteger(explicit) && explicit > 0 ? store.getSelfedit(explicit) : store.latestSelfedit();
+      if (!rec || rec.status !== 'awaiting_confirm') {
+        await sendText(msg.chatId, `没有待生效的自改（最新状态：${rec?.status ?? '无'}）。`);
+        return true;
+      }
+      const res = confirmSelfEdit(rec.id);
+      if (!res.ok) {
+        await sendText(msg.chatId, `没法重启：${res.reason}`);
+        return true;
+      }
+      await sendText(msg.chatId, `正在重启生效（#${rec.id}）…\n服务会断几秒，起来后我会主动告诉你结果。`);
+      return true;
+    }
+
+    if (!args.length) {
+      await sendText(
+        msg.chatId,
+        [
+          '用法：',
+          '· /selfedit <需求> —— 让我改自己的源码并跑验证',
+          '· /selfedit confirm [编号] —— 重启生效（默认不自动重启）',
+          '· /selfedit status —— 看最近的自改记录',
+          '· /selfedit on | off —— 开关',
+          '',
+          `限制：只改 ${config.selfedit.allowPaths.join(' ')}；单次 ≤${config.selfedit.maxLines} 行 / ≤${config.selfedit.maxFiles} 文件；每小时 ≤${config.selfedit.maxPerHour} 次`,
+        ].join('\n'),
+      );
+      return true;
+    }
+
+    if (!enabledNow) {
+      await sendText(msg.chatId, '自改功能当前关闭。发 `/selfedit on` 打开。');
+      return true;
+    }
+
+    const request = args.join(' ');
+    await sendText(msg.chatId, `收到，开始自改：${request.slice(0, 60)}\n改代码 + 跑 verify，大概 1–3 分钟，好了我发结果给你。`);
+
+    startSelfEdit({
+      request,
+      ctx: { chatId: msg.chatId, openId: msg.openId, mcp, sendText, workspace: config.workspace },
+    })
+      .then(async (res) => {
+        if (!res.ok) {
+          const tail = (res.verifyTail ?? '').split('\n').slice(-12).join('\n');
+          await sendText(msg.chatId, `❌ 自改 #${res.id ?? '?'} 没成：${res.reason}${tail ? `\n\n${tail}` : ''}`);
+          return;
+        }
+        const lines = [
+          `✅ 自改 #${res.id} 验证通过`,
+          `改动：${res.diffStat}`,
+          `文件：${res.files.slice(0, 6).join(', ')}`,
+        ];
+        if (res.summary) lines.push('', `说明：${res.summary.slice(0, 400)}`);
+        lines.push('', `要生效请回：/selfedit confirm ${res.id}`, '（默认不自动重启）');
+        await sendText(msg.chatId, lines.join('\n'));
+      })
+      .catch((err) => {
+        log.error('/selfedit 失败:', err?.stack ?? err);
+        sendText(msg.chatId, `❌ 自改异常：${err?.message ?? err}`).catch(() => {});
+      });
+
+    return true;
+  }
 
   if (spawnHead === '/new' || spawnHead === '新开') {
     const rest = parts.slice(1).join(' ');
@@ -249,6 +342,7 @@ async function handleCommand(msg, text) {
         '· 直接说需求，例如「查一下我未解决的 Jira 问题」「C2600051-2559 卡在哪」',
         '· /agents —— 列出本机正在跑的 agent 会话',
         '· /new <任务> —— 在 herdr 新开一个 agent 跑这项任务',
+        '· /selfedit <需求> —— 改我自己的源码并跑验证（confirm 才重启）',
         '· /report —— 立刻生成一次 Jira 日报（不等定时）',
         '· /reset —— 清空本会话上下文',
         '· /watch <目录名> —— 盯住某个会话，它跑完一轮就推消息给你',
@@ -346,6 +440,12 @@ async function main() {
     log.warn('ALLOWED_OPEN_IDS 未配置：当前会接受任意私聊用户。建议补上白名单。');
   }
 
+  const bootId = store.recordBoot({ pid: process.pid, version: headCommit() });
+  if (store.countBootsSince(Date.now() - 60_000) >= 3) {
+    log.error('启动风暴：60 秒内多次启动，已关闭自改并保留现场');
+    store.setJson('selfedit:enabled', false);
+  }
+
   mcp = await connectAll(config.mcp);
   if (config.ws.enabled) {
     wsClient = startEventStream(onWsEvent);
@@ -375,7 +475,20 @@ async function main() {
     },
   });
 
-  log.info('deputy-agent 就绪');
+  store.markBootHealthy(bootId);
+  log.info(`deputy-agent 就绪（boot #${bootId}）`);
+
+  // Report how the last self-edit ended — success or automatic rollback.
+  for (const rec of store.pendingSelfeditNotices()) {
+    const target = config.adminChatId || store.getJson('last_chat_id');
+    const applied = rec.status === 'applied';
+    const text = applied
+      ? `✅ 自改 #${rec.id} 已生效\n版本 ${rec.head_after ?? '?'}\n${rec.diff_stat ?? ''}`
+      : `⚠️ 自改 #${rec.id} 已回滚\n新版本没能在 25 秒内起来，已退回 ${rec.head_before}\n改动留在 state/selfedit/ 的补丁里`;
+    Promise.resolve(target ? sendText(target, text) : null)
+      .then(() => store.markSelfeditNotified(rec.id))
+      .catch((err) => log.warn('自改结果上报失败:', err?.message ?? err));
+  }
 }
 
 for (const sig of ['SIGINT', 'SIGTERM']) {

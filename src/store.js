@@ -26,6 +26,28 @@ const SCHEMA = `
     ts    INTEGER NOT NULL
   );
 
+  CREATE TABLE IF NOT EXISTS selfedit (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    request     TEXT    NOT NULL,
+    status      TEXT    NOT NULL,
+    head_before TEXT,
+    head_after  TEXT,
+    verify_ok   INTEGER,
+    verify_tail TEXT,
+    diff_stat   TEXT,
+    notified_at INTEGER,
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS boots (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    pid        INTEGER,
+    version    TEXT,
+    started_at INTEGER NOT NULL,
+    healthy_at INTEGER
+  );
+
   CREATE TABLE IF NOT EXISTS runs (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     chat_id    TEXT,
@@ -63,6 +85,25 @@ export function createStore(dbPath, historyLimit = () => config.agent.historyMes
     runStart: db.prepare(
       'INSERT INTO runs (chat_id, agent, task, status, started_at) VALUES (?, ?, ?, ?, ?)',
     ),
+    selfInsert: db.prepare(
+      'INSERT INTO selfedit (request, status, head_before, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ),
+    selfGet: db.prepare('SELECT * FROM selfedit WHERE id = ?'),
+    selfLatest: db.prepare('SELECT * FROM selfedit ORDER BY id DESC LIMIT 1'),
+    selfList: db.prepare('SELECT * FROM selfedit ORDER BY id DESC LIMIT ?'),
+    selfUpdate: db.prepare(
+      'UPDATE selfedit SET status = ?, head_after = ?, verify_ok = ?, verify_tail = ?, diff_stat = ?, updated_at = ? WHERE id = ?',
+    ),
+    selfCountSince: db.prepare('SELECT count(*) AS c FROM selfedit WHERE created_at >= ?'),
+    selfPendingNotices: db.prepare(
+      "SELECT * FROM selfedit WHERE status IN ('applied','rolled_back') AND notified_at IS NULL ORDER BY id",
+    ),
+    selfMarkNotified: db.prepare('UPDATE selfedit SET notified_at = ?, updated_at = ? WHERE id = ?'),
+    bootInsert: db.prepare('INSERT INTO boots (pid, version, started_at) VALUES (?, ?, ?)'),
+    bootHealthy: db.prepare('UPDATE boots SET healthy_at = ? WHERE id = ?'),
+    bootLatest: db.prepare('SELECT * FROM boots ORDER BY id DESC LIMIT 1'),
+    bootCountSince: db.prepare('SELECT count(*) AS c FROM boots WHERE started_at >= ?'),
+
     runFinish: db.prepare(
       'UPDATE runs SET status = ?, reply = ?, tokens_in = ?, tokens_out = ?, ended_at = ? WHERE id = ?',
     ),
@@ -117,6 +158,58 @@ export function createStore(dbPath, historyLimit = () => config.agent.historyMes
       } catch {
         /* bookkeeping must never break a reply */
       }
+    },
+
+    /* ---- self-edit bookkeeping ---- */
+    createSelfedit({ request, status = 'editing', headBefore = null }) {
+      const info = stmts.selfInsert.run(request, status, headBefore, Date.now(), Date.now());
+      return Number(info.lastInsertRowid);
+    },
+
+    updateSelfedit(id, { status, headAfter = null, verifyOk = null, verifyTail = null, diffStat = null }) {
+      stmts.selfUpdate.run(status, headAfter, verifyOk, verifyTail, diffStat, Date.now(), id);
+    },
+
+    getSelfedit(id) {
+      return stmts.selfGet.get(id) ?? null;
+    },
+
+    latestSelfedit() {
+      return stmts.selfLatest.get() ?? null;
+    },
+
+    listSelfedit(limit = 10) {
+      return stmts.selfList.all(limit);
+    },
+
+    countSelfeditSince(sinceMs) {
+      return Number(stmts.selfCountSince.get(sinceMs)?.c ?? 0);
+    },
+
+    pendingSelfeditNotices() {
+      return stmts.selfPendingNotices.all();
+    },
+
+    markSelfeditNotified(id) {
+      stmts.selfMarkNotified.run(Date.now(), Date.now(), id);
+    },
+
+    /* ---- boot watchdog ---- */
+    recordBoot({ pid, version }) {
+      const info = stmts.bootInsert.run(pid ?? null, version ?? null, Date.now());
+      return Number(info.lastInsertRowid);
+    },
+
+    markBootHealthy(id) {
+      stmts.bootHealthy.run(Date.now(), id);
+    },
+
+    latestBoot() {
+      return stmts.bootLatest.get() ?? null;
+    },
+
+    countBootsSince(sinceMs) {
+      return Number(stmts.bootCountSince.get(sinceMs)?.c ?? 0);
     },
 
     close() {

@@ -22,6 +22,9 @@
 | REQ-013 | 定时任务失败必须告警 | 日报生成失败要往会话推一条带失败原因的提示，不能静默；没有可投递会话时返回 `no-chat` 而不假装成功 |
 | REQ-014 | 一条命令在 herdr 里新开 agent 跑独立任务 | 创建独立 tab/分屏 → 启动 dsh → 等到 herdr 识别出 agent 才投递任务；agent 名字符合 `[a-z][a-z0-9_-]{0,31}`，非法名要报错；任务文本压成单行（`pane run` 每个换行都是一次回车） |
 | REQ-015 | `/new` 直接派活，不经过大模型 | 从聊天命令解析出任务 / `--cwd` / `--name` / `--split` 并直接调 `spawn_agent`；缺任务、缺参数、未知参数都要明确报错而不是瞎猜 |
+| REQ-016 | 自改只允许白名单路径与规模上限 | 仅 `src/ tests/ docs/ scripts/`；禁止 `package.json`/README/env；拒绝绝对路径与 `../`；单次 ≤10 文件 / ≤400 行 / 每小时 ≤3 次；违规整体拒绝并说明原因 |
+| REQ-017 | 自改必须跑 verify，重启失败要回滚 | verify 不通过就还原工作区并留补丁；重启后 25s 内没见到健康启动则 `git reset --hard` 回滚再重启 |
+| REQ-018 | 重启后必须上报自改结果 | 只有 `applied`/`rolled_back` 进待上报队列，且上报后不重复；启动时写入 boot 记录并在就绪后标记健康 |
 
 ## 测试与需求的映射
 
@@ -39,3 +42,5 @@
 | REQ-013 | `tests/daily-job.test.js` |
 | REQ-014 | `tests/spawn.test.js` |
 | REQ-015 | `tests/spawn.test.js` |
+| REQ-016 / REQ-017 | `tests/selfedit.test.js` |
+| REQ-018 | `tests/store.test.js` |

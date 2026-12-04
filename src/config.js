@@ -112,6 +112,30 @@ export const config = {
   ws: { enabled: process.env.WS_ENABLED !== '0' },
 
   /**
+   * Self-editing: let the bot rewrite its own source, verify, then restart.
+   * Off by default — turn it on deliberately with SELFEDIT_ENABLED=1.
+   */
+  selfedit: {
+    enabled: process.env.SELFEDIT_ENABLED === '1',
+    maxFiles: Number(process.env.SELFEDIT_MAX_FILES || 10),
+    maxLines: Number(process.env.SELFEDIT_MAX_LINES || 400),
+    maxPerHour: Number(process.env.SELFEDIT_MAX_PER_HOUR || 3),
+    verifyTimeoutMs: Number(process.env.SELFEDIT_VERIFY_TIMEOUT_MS || 180_000),
+    healthTimeoutMs: Number(process.env.SELFEDIT_HEALTH_TIMEOUT_MS || 25_000),
+    /** Only these prefixes may be touched. */
+    allowPaths: ['src/', 'tests/', 'docs/', 'scripts/'],
+    /** Never touch these, even if a prefix above would allow them. */
+    denyPaths: [
+      'package.json',
+      'package-lock.json',
+      '.gitignore',
+      '.env',
+      '.env.example',
+      'README.md',
+    ],
+  },
+
+  /**
    * Polling fallback. The tick is fast, but while the long connection is
    * healthy only every `slowFactor`-th tick actually calls the API — so the
    * steady-state cost is one request per intervalMs*slowFactor, and a broken

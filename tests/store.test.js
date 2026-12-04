@@ -60,3 +60,44 @@ test('[REQ-004] kv 支持 JSON 往返与缺省值', () => {
   store.setJson('obj', []);
   assert.deepEqual(store.getJson('obj'), []);
 });
+
+/* ------------------------------ REQ-018 ------------------------------ */
+
+test('[REQ-018] 自改记录只有 applied/rolled_back 才进待上报队列', () => {
+  const { store } = tempStore();
+  const editing = store.createSelfedit({ request: '改 A', headBefore: 'aaa' });
+  const failed = store.createSelfedit({ request: '改 B', headBefore: 'bbb' });
+  const applied = store.createSelfedit({ request: '改 C', headBefore: 'ccc' });
+  const rolled = store.createSelfedit({ request: '改 D', headBefore: 'ddd' });
+
+  store.updateSelfedit(failed, { status: 'verify_failed' });
+  store.updateSelfedit(applied, { status: 'applied', headAfter: 'ccc2', verifyOk: 1 });
+  store.updateSelfedit(rolled, { status: 'rolled_back' });
+
+  const pending = store.pendingSelfeditNotices().map((r) => r.id);
+  assert.deepEqual(pending, [applied, rolled], 'editing 与 verify_failed 不该上报');
+  assert.ok(!pending.includes(editing));
+
+  store.markSelfeditNotified(applied);
+  assert.deepEqual(store.pendingSelfeditNotices().map((r) => r.id), [rolled], '已上报的不再重复');
+});
+
+test('[REQ-018] 启动记录与健康标记', () => {
+  const { store } = tempStore();
+  const boot = store.recordBoot({ pid: 1234, version: 'abc1234' });
+  const latest = store.latestBoot();
+  assert.equal(latest.id, boot);
+  assert.equal(latest.healthy_at, null, '启动时还没健康');
+
+  store.markBootHealthy(boot);
+  assert.ok(store.latestBoot().healthy_at > 0);
+  assert.equal(store.countBootsSince(Date.now() - 60_000), 1);
+});
+
+test('[REQ-018] 频率统计只数最近一小时', () => {
+  const { store } = tempStore();
+  store.createSelfedit({ request: 'a' });
+  store.createSelfedit({ request: 'b' });
+  assert.equal(store.countSelfeditSince(Date.now() - 3_600_000), 2);
+  assert.equal(store.countSelfeditSince(Date.now() + 1000), 0);
+});

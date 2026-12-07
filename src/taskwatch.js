@@ -1,0 +1,180 @@
+import { log } from './log.js';
+import { listAgents, panePid } from './herdr.js';
+import { listSessions, findSessionByPid, readCompletion } from './dsh.js';
+import {
+  decideTaskState,
+  buildTaskNotice,
+  statArtifact,
+  TASK_RUNNING,
+} from './tasks.js';
+
+/**
+ * Background-task supervisor.
+ *
+ * Polls every task started from chat and turns "the agent finished" into one
+ * Feishu message. This exists because the proxy cannot sit and wait: waiting
+ * burns its step budget, and a task that outlives the process would be lost
+ * anyway.
+ *
+ * Two independent signals decide completion:
+ *
+ *  - the transcript, which is written by dsh and survives the agent exiting
+ *  - herdr's `completion_seq`, which only moves when an agent finishes a prompt
+ *
+ * The transcript wins when both are available because it carries the actual
+ * conclusion; herdr covers the window where the transcript has not been
+ * flushed yet.
+ *
+ * Cost per idle tick is one `herdr agent list`; nothing is decompressed until
+ * a task is actually tracked.
+ */
+
+/** Give up delivering after this many failures instead of retrying forever. */
+const MAX_DELIVER_ATTEMPTS = 5;
+const attempts = new Map();
+
+/** Resolve pane → pid → dsh session. Persisted, so it is only done once. */
+function resolveSession(task, { panePidFn, sessionsFn }) {
+  const { pid, error } = panePidFn(task.pane_id);
+  if (error) return { error };
+  const session = findSessionByPid(pid, sessionsFn());
+  if (!session) return { error: `pane 的 pid ${pid} 不在 dsh 会话表里` };
+  return { sessionId: session.sessionId, pid };
+}
+
+async function deliver(task, tasks, notify) {
+  const state = task.status === TASK_RUNNING ? null : task.status;
+  if (!state) return false;
+
+  const artifact = statArtifact(task.artifact);
+  const text = buildTaskNotice(task, {
+    state,
+    reason: task.reason ?? 'completed',
+    reply: task.result ?? '',
+    artifactPath: artifact ? task.artifact : null,
+  });
+
+  const chatId = task.chat_id;
+  if (!chatId) {
+    log.warn(`任务 #${task.id} 没有可投递的会话，跳过通知`);
+    return false;
+  }
+
+  try {
+    await notify(chatId, text);
+    tasks.markNotified(task.id);
+    attempts.delete(task.id);
+    log.info(`任务完成通知 → #${task.id} ${task.name ?? ''}（${state}）`);
+    return true;
+  } catch (err) {
+    const n = (attempts.get(task.id) ?? 0) + 1;
+    if (n >= MAX_DELIVER_ATTEMPTS) {
+      // A permanently broken chat id must not turn into a message every 10s.
+      attempts.delete(task.id);
+      tasks.markNotified(task.id);
+      log.error(`任务 #${task.id} 通知连续失败 ${n} 次，已放弃:`, err?.message ?? err);
+    } else {
+      attempts.set(task.id, n);
+      log.error(`任务 #${task.id} 通知失败（第 ${n} 次）:`, err?.message ?? err);
+    }
+    return false;
+  }
+}
+
+/**
+ * One supervisor pass. Exported so tests can drive it with fake herdr/dsh.
+ */
+export async function watchOnce(tasks, deps = {}) {
+  const {
+    notify = async () => {},
+    now = Date.now(),
+    listAgentsFn = listAgents,
+    panePidFn = panePid,
+    sessionsFn = listSessions,
+    completionFn = readCompletion,
+  } = deps;
+
+  const result = { checked: 0, finished: [] };
+
+  // Anything that finished while we were down still owes the user a message.
+  for (const stale of tasks.unnotified()) {
+    await deliver(stale, tasks, notify);
+  }
+
+  const running = tasks.running();
+  result.checked = running.length;
+  if (!running.length) return result;
+
+  const { agents } = listAgentsFn();
+  const byPane = new Map(agents.map((a) => [a.paneId, a]));
+  const sessions = sessionsFn();
+
+  for (const task of running) {
+    const agent = task.pane_id ? byPane.get(task.pane_id) ?? null : null;
+
+    // Learn which dsh session this pane owns. Only possible while it runs.
+    let sessionId = task.session_id;
+    if (!sessionId && agent) {
+      const resolved = resolveSession(task, { panePidFn, sessionsFn: () => sessions });
+      if (resolved.sessionId) {
+        sessionId = resolved.sessionId;
+        tasks.linkSession(task.id, { sessionId });
+        task.session_id = sessionId;
+      }
+    }
+
+    // First sighting of a live agent: remember where its completion counter
+    // stands, otherwise "already idle" would read as "just finished".
+    if (agent && task.baseline_seq == null) {
+      tasks.setBaseline(task.id, agent.completionSeq);
+      task.baseline_seq = agent.completionSeq;
+    }
+
+    let completion = { turnEnd: null, reply: '' };
+    if (sessionId) {
+      const got = completionFn(sessionId, { sinceMs: Number(task.created_at) || 0 });
+      if (!got?.error) completion = got;
+    }
+
+    const state = decideTaskState({
+      task,
+      agent,
+      turnEnd: completion.turnEnd,
+      now,
+      timeoutMs: tasks.timeoutMs,
+    });
+    if (state === TASK_RUNNING) continue;
+
+    const reply = completion.reply ?? '';
+    const reason = completion.turnEnd?.data?.reason?.kind ?? 'completed';
+    tasks.finish(task.id, { status: state, result: reply, reason });
+    task.status = state;
+    task.result = reply;
+    task.reason = reason;
+    result.finished.push({ id: task.id, state });
+
+    await deliver(task, tasks, notify);
+  }
+
+  return result;
+}
+
+export function startTaskWatch({ tasks, notify, intervalMs = 10_000 }) {
+  let running = false;
+  const run = async () => {
+    if (running) return;
+    running = true;
+    try {
+      await watchOnce(tasks, { notify });
+    } catch (err) {
+      log.warn('任务监督异常:', err?.message ?? err);
+    } finally {
+      running = false;
+    }
+  };
+  const timer = setInterval(run, intervalMs);
+  timer.unref?.();
+  // First pass quickly: a task started before the last restart may be done.
+  setTimeout(run, 2000).unref?.();
+  return timer;
+}

@@ -5,6 +5,8 @@ import { config } from './config.js';
 import { log } from './log.js';
 import { listSessions, resolveSession, summarizeSession, injectPrompt, sessionLabel } from './dsh.js';
 import { addWatch } from './watcher.js';
+import { store } from './store.js';
+import { createTaskRegistry, shortenPath, formatDuration } from './tasks.js';
 
 const MAX_OUT = config.agent.maxToolResultChars;
 
@@ -295,23 +297,26 @@ export const TOOL_DEFS = {
   spawn_agent: {
     name: 'spawn_agent',
     description:
-      '在 herdr 里新开一个 agent（独立 tab 或分屏），让它单独跑一项任务，不占用当前会话。任务必须自包含——新 agent 看不到你和用户的对话。',
+      '在 herdr 里新开一个 agent（独立 tab 或分屏），让它单独跑一项任务，不占用当前会话。任务必须自包含——新 agent 看不到你和用户的对话。派出去后立刻就能回答用户，跑完会有通知。',
     input_schema: {
       type: 'object',
       properties: {
         task: { type: 'string', description: '自包含的任务描述' },
-        cwd: { type: 'string', description: '工作目录；默认沿用当前 pane 的目录' },
+        cwd: { type: 'string', description: '工作目录；默认用 AGENT_WORKSPACE，不要留空' },
         name: { type: 'string', description: 'agent 名字（小写字母开头，可含数字/-/_），默认 spawn-时分秒' },
+        artifact: { type: 'string', description: '可选：约定产物文件的绝对路径（如报告 md），完成通知里会带上' },
         split: { type: 'boolean', description: 'true=在当前 pane 分屏；默认新开一个 tab' },
       },
       required: ['task'],
     },
     async run(input, ctx) {
       const script = path.join(config.root, 'scripts', 'spawn-agent.mjs');
+      // Never let herdr pick the directory: an empty cwd lands the agent in
+      // whatever pane happened to be focused when the bot ran.
+      const cwd = input.cwd ? String(input.cwd) : config.workspace;
       // --json is unconditional: without it the script prints human text and
       // the caller loses the pane id it needs to follow up.
-      const args = [script, String(input.task), '--json'];
-      if (input.cwd) args.push('--cwd', input.cwd);
+      const args = [script, String(input.task), '--json', '--cwd', cwd];
       if (input.name) args.push('--name', input.name);
       if (input.split) args.push('--split');
 
@@ -324,13 +329,83 @@ export const TOOL_DEFS = {
       if (res.status !== 0) {
         return { ok: false, error: (res.stderr || stdout || `exit ${res.status}`).slice(-600) };
       }
+
+      let parsed;
       try {
-        const parsed = JSON.parse(stdout.split('\n').filter(Boolean).at(-1));
-        log.info(`spawn_agent → ${parsed.paneId} (${parsed.cwd})`);
-        return parsed;
+        parsed = JSON.parse(stdout.split('\n').filter(Boolean).at(-1));
       } catch {
-        return { ok: true, raw: stdout.slice(-600) };
+        return { ok: true, raw: stdout.slice(-600), warning: '没能解析启动结果，未登记任务，因此不会有完成通知' };
       }
+      if (!parsed?.ok) return parsed ?? { ok: false, error: '启动脚本没有返回 ok' };
+
+      const task = tasks.create({
+        name: parsed.name,
+        paneId: parsed.paneId,
+        tabId: parsed.tabId ?? null,
+        cwd: parsed.cwd || cwd,
+        task: String(input.task),
+        artifact: input.artifact ? String(input.artifact) : null,
+        chatId: ctx.chatId ?? null,
+      });
+      log.info(`spawn_agent → ${parsed.paneId} (${parsed.cwd || cwd}) 任务 #${task.id}`);
+      return { ...parsed, cwd: parsed.cwd || cwd, taskId: task.id, watching: true };
+    },
+  },
+
+  /* ---- 后台任务：派出去以后靠这里看进度，不要靠猜 ---- */
+  task_list: {
+    name: 'task_list',
+    description:
+      '列出从聊天里派出去的后台任务（id、名字、状态、pane、目录、跑了多久）。用户问"那个任务怎么样了""还有几个在跑"时用它。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'integer', description: '最多几条，默认 10' },
+        only_running: { type: 'boolean', description: '只看还在跑的' },
+      },
+      required: [],
+    },
+    async run(input) {
+      const rows = input.only_running ? tasks.running() : tasks.recent(Number(input.limit) || 10);
+      if (!rows.length) return { tasks: [], note: '还没有登记过任何后台任务' };
+      return {
+        count: rows.length,
+        tasks: rows.map((t) => ({
+          id: t.id,
+          name: t.name,
+          status: t.status,
+          pane: t.pane_id,
+          cwd: shortenPath(t.cwd),
+          age: formatDuration(Date.now() - Number(t.created_at)),
+          resultHead: (t.result ?? '').slice(0, 160),
+        })),
+      };
+    },
+  },
+
+  task_status: {
+    name: 'task_status',
+    description: '查看单个后台任务的详情（原任务、进度、已完成时的结论）。只在需要细节时用，列表优先用 task_list。',
+    input_schema: {
+      type: 'object',
+      properties: { id: { type: 'integer', description: '任务编号（task_list 里的 id）' } },
+      required: ['id'],
+    },
+    async run(input) {
+      const t = tasks.get(input.id);
+      if (!t) return { error: `没有任务 #${input.id}` };
+      return {
+        id: t.id,
+        name: t.name,
+        status: t.status,
+        pane: t.pane_id,
+        tab: t.tab_id,
+        cwd: shortenPath(t.cwd),
+        artifact: t.artifact,
+        age: formatDuration(Date.now() - Number(t.created_at)),
+        task: String(t.task ?? '').slice(0, 600),
+        result: t.result ? String(t.result).slice(0, 1200) : null,
+      };
     },
   },
 
@@ -463,6 +538,9 @@ export const TOOL_DEFS = {
     },
   },
 };
+
+/** Shared task registry — one per process, over the live database. */
+export const tasks = createTaskRegistry(store);
 
 /** Anthropic-format tool definitions for the named subset. */
 export function toolDefsFor(names) {

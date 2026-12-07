@@ -60,6 +60,29 @@ const SCHEMA = `
     started_at INTEGER,
     ended_at   INTEGER
   );
+
+  -- A task is work handed to an agent that outlives a single chat turn: the
+  -- spawner returns immediately and this row is how we find the pane, the
+  -- transcript and the conclusion again later.
+  CREATE TABLE IF NOT EXISTS tasks (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    name         TEXT,
+    pane_id      TEXT,
+    tab_id       TEXT,
+    cwd          TEXT,
+    task         TEXT,
+    artifact     TEXT,
+    chat_id      TEXT,
+    status       TEXT NOT NULL,
+    session_id   TEXT,
+    baseline_seq INTEGER,
+    result       TEXT,
+    reason       TEXT,
+    notified_at  INTEGER,
+    created_at   INTEGER NOT NULL,
+    updated_at   INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks (status, id);
 `;
 
 /**
@@ -109,6 +132,25 @@ export function createStore(dbPath, historyLimit = () => config.agent.historyMes
 
     runFinish: db.prepare(
       'UPDATE runs SET status = ?, reply = ?, tokens_in = ?, tokens_out = ?, ended_at = ? WHERE id = ?',
+    ),
+
+    taskInsert: db.prepare(
+      `INSERT INTO tasks (name, pane_id, tab_id, cwd, task, artifact, chat_id, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ),
+    taskGet: db.prepare('SELECT * FROM tasks WHERE id = ?'),
+    taskByStatus: db.prepare('SELECT * FROM tasks WHERE status = ? ORDER BY id DESC LIMIT ?'),
+    taskRecent: db.prepare('SELECT * FROM tasks ORDER BY id DESC LIMIT ?'),
+    taskSetStatus: db.prepare(
+      'UPDATE tasks SET status = ?, result = ?, reason = ?, updated_at = ? WHERE id = ?',
+    ),
+    taskSetSession: db.prepare(
+      'UPDATE tasks SET session_id = ?, baseline_seq = ?, updated_at = ? WHERE id = ?',
+    ),
+    taskSetBaseline: db.prepare('UPDATE tasks SET baseline_seq = ?, updated_at = ? WHERE id = ?'),
+    taskMarkNotified: db.prepare('UPDATE tasks SET notified_at = ?, updated_at = ? WHERE id = ?'),
+    taskUnnotified: db.prepare(
+      "SELECT * FROM tasks WHERE status != 'running' AND notified_at IS NULL ORDER BY id",
     ),
   };
 
@@ -218,6 +260,56 @@ export function createStore(dbPath, historyLimit = () => config.agent.historyMes
     /** Boots that never reported healthy — the real crash-loop signal. */
     countUnhealthyBootsSince(sinceMs) {
       return Number(stmts.bootUnhealthySince.get(sinceMs)?.c ?? 0);
+    },
+
+    /* ---- background tasks ---- */
+    createTask({ name, paneId, tabId, cwd = '', task, artifact = null, chatId = null }) {
+      const info = stmts.taskInsert.run(
+        name ?? null,
+        paneId ?? null,
+        tabId ?? null,
+        cwd || null,
+        task ?? null,
+        artifact,
+        chatId,
+        'running',
+        Date.now(),
+        Date.now(),
+      );
+      return Number(info.lastInsertRowid);
+    },
+
+    getTask(id) {
+      return stmts.taskGet.get(id) ?? null;
+    },
+
+    runningTasks(limit = 50) {
+      return stmts.taskByStatus.all('running', limit);
+    },
+
+    recentTasks(limit = 10) {
+      return stmts.taskRecent.all(limit);
+    },
+
+    finishTask(id, { status, result = null, reason = null }) {
+      stmts.taskSetStatus.run(status, result, reason, Date.now(), id);
+    },
+
+    linkTaskSession(id, { sessionId, baselineSeq = null }) {
+      stmts.taskSetSession.run(sessionId, baselineSeq, Date.now(), id);
+    },
+
+    setTaskBaseline(id, baselineSeq) {
+      stmts.taskSetBaseline.run(baselineSeq, Date.now(), id);
+    },
+
+    /** Finished tasks whose owner has not been told yet. */
+    unnotifiedTasks() {
+      return stmts.taskUnnotified.all();
+    },
+
+    markTaskNotified(id) {
+      stmts.taskMarkNotified.run(Date.now(), Date.now(), id);
     },
 
     close() {

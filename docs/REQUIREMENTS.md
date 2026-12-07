@@ -25,6 +25,9 @@
 | REQ-016 | 自改只允许白名单路径与规模上限 | 仅 `src/ tests/ docs/ scripts/`；禁止 `package.json`/README/env；拒绝绝对路径与 `../`；单次 ≤10 文件 / ≤400 行 / 每小时 ≤3 次；违规整体拒绝并说明原因 |
 | REQ-017 | 自改必须跑 verify，重启失败要回滚 | verify 不通过就还原工作区并留补丁；重启后 25s 内没见到健康启动则 `git reset --hard` 回滚再重启 |
 | REQ-018 | 重启后必须上报自改结果 | 只有 `applied`/`rolled_back` 进待上报队列，且上报后不重复；启动时写入 boot 记录并在就绪后标记健康 |
+| REQ-019 | 步数预算用尽也必须给出结论 | 剩余 ≤2 步时把预算提醒塞进同一条 `tool_result` 消息（不新开一轮，避免破坏 user/assistant 交替）；耗尽后追加一次禁用工具的收尾调用，成功即返回真实结论并标 `recovered`，失败才退回占位文本并说明原因 |
+| REQ-020 | 后台任务必须登记且可回看 | 任务落库（pane / cwd / 原任务 / 约定产物 / 状态）；完成判定优先看转录里**晚于派发时间**的 `turn/end`，其次看 herdr `completion_seq` 前进且已 idle；pane 消失判 `gone`、超时判 `timeout`；通知含任务号 / 名字 / 产物 / 正文，且只发一次 |
+| REQ-021 | 任务监督器必须主动把结果推给用户 | 每轮只调一次 `herdr agent list` 覆盖全部任务；pane → pid → 会话只解析一次并持久化；进程重启后补发已结束但未通知的任务；产物文件不存在时仍然发正文；pane 丢了用转录兜底 |
 
 ## 测试与需求的映射
 
@@ -44,3 +47,6 @@
 | REQ-015 | `tests/spawn.test.js` |
 | REQ-016 / REQ-017 | `tests/selfedit.test.js` |
 | REQ-018 | `tests/store.test.js` |
+| REQ-019 | `tests/agent-loop.test.js` |
+| REQ-020 | `tests/tasks.test.js` |
+| REQ-021 | `tests/taskwatch.test.js` |

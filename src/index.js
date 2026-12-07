@@ -12,7 +12,9 @@ import { startPoller } from './poller.js';
 import { listSessions, sessionLabel, resolveSession } from './dsh.js';
 import { startWatcher, addWatch, removeWatch, watchedSessions } from './watcher.js';
 import { parseSpawnArgs, SPAWN_USAGE } from './spawn-command.js';
-import { runTool } from './tools.js';
+import { runTool, tasks } from './tools.js';
+import { startTaskWatch } from './taskwatch.js';
+import { formatDuration, shortenPath } from './tasks.js';
 import { startSelfEdit, confirmSelfEdit, headCommit } from './selfedit/run.js';
 
 let mcp;
@@ -97,7 +99,7 @@ async function respond(msg, text) {
     store.appendMessage(msg.chatId, 'user', text);
     store.appendMessage(msg.chatId, 'assistant', reply);
     await sendText(msg.chatId, reply);
-    store.finishRun(runId, { status: 'ok', reply, ...result.usage });
+    store.finishRun(runId, { status: result.truncated ? 'truncated' : 'ok', reply, ...result.usage });
     await reactSettle(msg.messageId, msg.reactionId, true);
 
     log.info(
@@ -234,26 +236,24 @@ async function handleCommand(msg, text) {
     );
 
     // Fire and forget: the spawn takes ~20s and must not block the queue.
-    runTool('spawn_agent', parsed, { chatId: msg.chatId })
+    // The task row is written by the tool, so "will notify you" is only ever
+    // said when a supervisor will actually be watching it.
+    runTool('spawn_agent', { ...parsed, cwd: parsed.cwd || config.workspace }, { chatId: msg.chatId })
       .then(async (res) => {
-        if (res?.ok) {
+        if (res?.ok && res.taskId) {
           const lines = [
             `✅ 已起好：${res.name}`,
-            `pane ${res.paneId}${res.tabId ? ` · tab ${res.tabId}` : ''}`,
-            res.cwd ? `目录 ${res.cwd}` : '目录 (herdr 默认)',
+            `任务 #${res.taskId} · pane ${res.paneId}${res.tabId ? ` · tab ${res.tabId}` : ''}`,
+            `目录 ${res.cwd}`,
             '',
-            `看进展：herdr agent get ${res.paneId}`,
-            `跑完后我会收到通知（自动监听已生效）`,
+            '跑完我会把结论推给你；中途看进度发 `/tasks`。',
           ];
           await sendText(msg.chatId, lines.join('\n'));
-          try {
-            const { listSessions } = await import('./dsh.js');
-            const { addWatch } = await import('./watcher.js');
-            const live = listSessions().find((s) => s.cwd && res.cwd && s.cwd === res.cwd);
-            if (live) addWatch(live);
-          } catch {
-            /* watching is best-effort */
-          }
+        } else if (res?.ok) {
+          await sendText(
+            msg.chatId,
+            `⚠️ agent 起来了（${res.paneId}），但没能登记任务，所以不会自动通知。\n看进展：herdr agent get ${res.paneId}`,
+          );
         } else {
           await sendText(msg.chatId, `❌ 起 agent 失败：${res?.error ?? '未知错误'}`);
         }
@@ -268,6 +268,43 @@ async function handleCommand(msg, text) {
 
 
   const head = (parts[0] || '').toLowerCase();
+
+  if (head === '/tasks') {
+    const rows = tasks.recent(10);
+    if (!rows.length) {
+      await sendText(msg.chatId, '还没有派过后台任务。用 `/new <任务>` 或让我 spawn 一个。');
+      return true;
+    }
+    const lines = ['后台任务（最近 10 个）：', ''];
+    for (const t of rows) {
+      const age = formatDuration(Date.now() - Number(t.created_at));
+      const mark = t.status === 'running' ? '▶' : t.status === 'done' ? '✅' : '⚠️';
+      lines.push(`${mark} #${t.id} ${t.name ?? ''} · ${t.status} · ${age}`);
+      if (t.artifact) lines.push(`   产物 ${t.artifact}`);
+    }
+    lines.push('', '详情：`/task <id>`');
+    await sendText(msg.chatId, lines.join('\n'));
+    return true;
+  }
+
+  if (head === '/task') {
+    const id = Number(parts[1]);
+    const t = Number.isInteger(id) ? tasks.get(id) : null;
+    if (!t) {
+      await sendText(msg.chatId, '用法：`/task <id>`（id 从 `/tasks` 里看）');
+      return true;
+    }
+    const lines = [
+      `任务 #${t.id} · ${t.name ?? ''}`,
+      `状态 ${t.status} · ${formatDuration(Date.now() - Number(t.created_at))}`,
+      `pane ${t.pane_id ?? '?'} · 目录 ${shortenPath(t.cwd)}`,
+      '',
+      `原任务：${String(t.task ?? '').slice(0, 500)}`,
+    ];
+    if (t.result) lines.push('', `结论：${String(t.result).slice(0, 1200)}`);
+    await sendText(msg.chatId, lines.join('\n'));
+    return true;
+  }
 
   if (head === '/watch' || head === '盯' || head === '/unwatch' || head === '别盯') {
     const ref = parts.slice(1).join(' ').trim();
@@ -341,7 +378,9 @@ async function handleCommand(msg, text) {
         '我支持这些用法：',
         '· 直接说需求，例如「查一下我未解决的 Jira 问题」「C2600051-2559 卡在哪」',
         '· /agents —— 列出本机正在跑的 agent 会话',
-        '· /new <任务> —— 在 herdr 新开一个 agent 跑这项任务',
+        '· /new <任务> —— 在 herdr 新开一个 agent 跑这项任务（跑完自动通知）',
+        '· /tasks —— 看派出去的后台任务',
+        '· /task <id> —— 看某个任务的详情与结论',
         '· /selfedit <需求> —— 改我自己的源码并跑验证（confirm 才重启）',
         '· /report —— 立刻生成一次 Jira 日报（不等定时）',
         '· /reset —— 清空本会话上下文',
@@ -472,6 +511,18 @@ async function main() {
       const target = config.adminChatId || store.getJson('last_chat_id');
       if (!target) {
         log.warn('没有可投递的会话，跳过会话通知');
+        return;
+      }
+      await sendText(target, text);
+    },
+  });
+
+  startTaskWatch({
+    tasks,
+    notify: async (chatId, text) => {
+      const target = chatId || config.adminChatId || store.getJson('last_chat_id');
+      if (!target) {
+        log.warn('没有可投递的会话，跳过任务通知');
         return;
       }
       await sendText(target, text);

@@ -217,11 +217,49 @@ export function summarizeSession(sessionId, { frames = 24 } = {}) {
 }
 
 /**
+ * Find the turn that ended at or after `sinceMs`, with whatever the assistant
+ * said in that turn.
+ *
+ * This is what a background-task supervisor needs: a task is "finished" once
+ * the transcript holds a `turn/end` newer than the moment we handed it over,
+ * and the sentence worth sending the user is the last assistant text of that
+ * same turn.
+ *
+ * @returns {{turnEnd: object|null, reply: string, events: object[]}}
+ */
+export function readCompletion(sessionId, { sinceMs = 0, frames = 64, maxBytes = 4 * 1024 * 1024 } = {}) {
+  const { events, error } = readTailEvents(sessionId, { frames, maxBytes });
+  if (error) return { error, turnEnd: null, reply: '', events: [] };
+
+  const ordered = [...events].sort((a, b) => (Number(a.seq) || 0) - (Number(b.seq) || 0));
+  const turnEnd = [...ordered]
+    .reverse()
+    .find((e) => e.type === 'turn/end' && (Number(e.time) || 0) >= sinceMs);
+  if (!turnEnd) return { turnEnd: null, reply: '', events: ordered };
+
+  const turn = turnEnd.data?.turn;
+  const reply = [...ordered]
+    .filter((e) => (Number(e.seq) || 0) <= (Number(turnEnd.seq) || 0))
+    .filter((e) => (turn == null ? true : e.data?.turn === turn))
+    .reverse()
+    .filter((e) => e.type === 'assistant/message')
+    .map((e) => textOfContent(e.data?.message?.content))
+    .find((t) => t);
+
+  return { turnEnd, reply: reply ?? '', events: ordered };
+}
+
+/** Locate a live session by the pid that owns it (herdr pane → servers.json). */
+export function findSessionByPid(pid, sessions = listSessions()) {
+  const want = Number(pid);
+  return sessions.find((s) => s.pid === want) ?? null;
+}
+
+/**
  * Push text into a live session's prompt box and optionally submit it.
  * The trailing space is dsh's convention for "append without submitting";
  * `prompt.submit` then sends the turn.
- */
-export function injectPrompt(sessionId, text, { submit = true, timeoutMs = 4000 } = {}) {
+ */export function injectPrompt(sessionId, text, { submit = true, timeoutMs = 4000 } = {}) {
   const sockPath = path.join(INJECT_DIR, `${sessionId}.sock`);
   return new Promise((resolve) => {
     let settled = false;

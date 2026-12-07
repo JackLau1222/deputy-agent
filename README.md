@@ -98,9 +98,38 @@ tab create / pane split → pane run <pane> "dsh dsh-tui" → 等 herdr 识别�
 
 **为什么不直接用 `herdr agent start/prompt`**：`agent start --kind` 的取值里没有 `dsh-tui`；而 `agent prompt` 对非 `agent start` 拉起的 agent 会报 `not an active named agent`。所以走 pane 层原语绕开 agent 生命周期授权。
 
-起一个 agent 大约 20 秒（要等 dsh TUI 起来并被 herdr 识别），所以是"投递后立即返回"的异步模型，用 `herdr agent get <pane>` 看进展。
+起一个 agent 大约 20 秒（要等 dsh TUI 起来并被 herdr 识别），所以是"投递后立即返回"的异步模型。
 
-飞书里也能用：说「新开一个 agent 去跑 XXX」，bot 会调用 `spawn_agent` 工具做同样的事。
+**`--cwd` 必填**（或设 `AGENT_WORKSPACE`）。以前留空时 herdr 会拿"当前聚焦 pane"的目录，
+于是 bot 派出去的 agent 会掉进一个不相干的 checkout 里——现在这种情况直接报错。
+
+### 后台任务：派出去，跑完主动汇报
+
+`spawn_agent` 成功后会写一条 `tasks` 记录，`src/taskwatch.js` 每 10 秒扫一遍：
+
+```
+pane 还活着？  ── 否 ──→ gone（用转录兜底，能读到就给正文）
+   │
+   ├─ 转录里有晚于派发时间的 turn/end？ ── 是 ──→ done，取这一轮最后的助手正文
+   ├─ herdr completion_seq 前进且已 idle？ ─ 是 ──→ done
+   └─ 都没等到，超过 2 小时 ─────────────→ timeout
+```
+
+pane → pid → dsh 会话的对应关系只解析一次并落库（`herdr pane process-info` 拿 pid，
+`servers.json` 用它换 sessionId），所以 agent 退出后依然能按会话读到转录。
+
+飞书里：
+
+- `/new <任务>` —— 新开 agent，**跑完自动把结论推给你**
+- `/tasks` —— 看所有后台任务
+- `/task <id>` —— 看某个任务的原任务与结论
+
+任务可以声明 `artifact`（约定的产物文件绝对路径），完成通知里会带上它。
+
+**为什么不让 proxy 自己等**：它的步数预算只有 12 步，等一个长任务就是连着空转。
+现在 proxy 只负责"派出去 + 回一句话"，长活全在独立进程里跑，跑完由监督器推消息。
+如果它真的把步数用完了，还有两道保底：剩 2 步时会把预算提醒塞进工具结果，
+耗尽后追加一次**禁用工具**的收尾调用，用手上已有的信息给出结论——不会再交白卷。
 
 ## 自改：让机器人改自己的源码
 

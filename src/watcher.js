@@ -17,6 +17,7 @@ import { log } from './log.js';
 const WATCH_KEY = 'watch:sessions';
 const seqKey = (sessionId) => `watch:seq:${sessionId}`;
 const msgKey = (sessionId) => `watch:lastmsg:${sessionId}`;
+const cwdKey = (sessionId) => `watch:cwd:${sessionId}`;
 
 /** Per-session { mtimeMs, size } so unchanged files skip decompression. */
 const fileCache = new Map();
@@ -44,6 +45,7 @@ export function addWatch(session) {
     saveWatched(list);
   }
   store.setJson(seqKey(session.sessionId), currentSeq(session.sessionId));
+  if (session.cwd) store.setJson(cwdKey(session.sessionId), session.cwd);
   fileCache.delete(session.sessionId);
 }
 
@@ -116,8 +118,15 @@ async function tick(sessions, notify) {
   const wanted = new Set(watchedSessions());
   if (!wanted.size) return;
 
-  for (const session of sessions) {
-    if (!wanted.has(session.sessionId)) continue;
+  // Iterate the *watched* set, not the live one: a session that exits between
+  // two ticks drops out of servers.json, and its last turn/end would then
+  // never be read. The transcript file outlives the process, so keep reading
+  // it after the session is gone.
+  const live = new Map(sessions.map((s) => [s.sessionId, s]));
+
+  for (const sessionId of wanted) {
+    const session = live.get(sessionId) ?? { sessionId, cwd: store.getJson(cwdKey(sessionId), '') };
+    if (live.has(sessionId) && session.cwd) store.setJson(cwdKey(sessionId), session.cwd);
 
     const file = transcriptPath(session.sessionId);
     if (!file) continue;

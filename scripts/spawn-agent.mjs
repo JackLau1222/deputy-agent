@@ -117,15 +117,23 @@ async function main() {
   const name = sanitizeName(opts.name, `spawn-${new Date().toTimeString().slice(0, 8).replace(/:/g, '')}`);
   const workspaceId = process.env.HERDR_WORKSPACE_ID || '';
 
-  // Resolve cwd: explicit > current pane's cwd > herdr's default.
+  // Resolve cwd explicitly. Leaving it empty used to hand the decision to
+  // herdr, which silently used whatever pane happened to be focused — the bot
+  // then spawned agents in unrelated checkout directories. Never do that.
   let cwd = opts.cwd ? path.resolve(opts.cwd.replace(/^~(?=$|\/)/, os.homedir())) : '';
   if (!cwd && process.env.HERDR_PANE_ID) {
     try {
       const pane = herdr(['pane', 'get', process.env.HERDR_PANE_ID]).pane;
       cwd = pane?.foreground_cwd || pane?.cwd || '';
     } catch {
-      /* fall through to herdr default */
+      /* fall through */
     }
+  }
+  if (!cwd && process.env.AGENT_WORKSPACE) {
+    cwd = path.resolve(process.env.AGENT_WORKSPACE);
+  }
+  if (!cwd) {
+    throw new Error('无法确定工作目录：请用 --cwd 指定（或设置 AGENT_WORKSPACE）');
   }
 
   let paneId;

@@ -28,6 +28,7 @@
 | REQ-019 | 步数预算用尽也必须给出结论 | 剩余 ≤2 步时把预算提醒塞进同一条 `tool_result` 消息（不新开一轮，避免破坏 user/assistant 交替）；耗尽后追加一次禁用工具的收尾调用，成功即返回真实结论并标 `recovered`，失败才退回占位文本并说明原因 |
 | REQ-020 | 后台任务必须登记且可回看 | 任务落库（pane / cwd / 原任务 / 约定产物 / 状态）；完成判定优先看转录里**晚于派发时间**的 `turn/end`，其次看 herdr `completion_seq` 前进且已 idle；pane 消失判 `gone`、超时判 `timeout`；通知含任务号 / 名字 / 产物 / 正文，且只发一次 |
 | REQ-021 | 任务监督器必须主动把结果推给用户 | 每轮只调一次 `herdr agent list` 覆盖全部任务；pane → pid → 会话只解析一次并持久化；进程重启后补发已结束但未通知的任务；产物文件不存在时仍然发正文；pane 丢了用转录兜底 |
+| REQ-022 | 一次性定时任务只触发一次，重启不丢也不重发 | 绝对本地时间（分钟精度）落 sqlite；`pending → sending → fired` 用条件更新抢占，并发/多进程只发一次；重启时 `sending` 残留按已发送回收；宽限期内补发一次并标注原定时间，超出宽限标 `missed` 永不发送；CLI 支持 add/list/cancel/run，`--dry-run` 只打印本应发送的内容且不改状态；每日日报任务的定义与行为保持不变 |
 
 ## 测试与需求的映射
 
@@ -50,3 +51,4 @@
 | REQ-019 | `tests/agent-loop.test.js` |
 | REQ-020 | `tests/tasks.test.js` |
 | REQ-021 | `tests/taskwatch.test.js` |
+| REQ-022 | `tests/once-tasks.test.js` |

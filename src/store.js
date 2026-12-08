@@ -83,6 +83,23 @@ const SCHEMA = `
     updated_at   INTEGER NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks (status, id);
+
+  -- A one-off reminder fires once at a wall-clock minute and then expires.
+  -- status is the whole state machine: pending -> sending -> fired, with
+  -- missed/failed/canceled as terminals. Claiming is a conditional UPDATE so
+  -- two processes (daemon + CLI) can never both send the same row.
+  CREATE TABLE IF NOT EXISTS once_tasks (
+    id         TEXT PRIMARY KEY,
+    due_at     INTEGER NOT NULL,
+    kind       TEXT    NOT NULL DEFAULT 'text',
+    text       TEXT    NOT NULL,
+    chat_id    TEXT,
+    status     TEXT    NOT NULL,
+    note       TEXT,
+    created_at INTEGER NOT NULL,
+    fired_at   INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS idx_once_tasks_due ON once_tasks (status, due_at);
 `;
 
 /**
@@ -151,6 +168,31 @@ export function createStore(dbPath, historyLimit = () => config.agent.historyMes
     taskMarkNotified: db.prepare('UPDATE tasks SET notified_at = ?, updated_at = ? WHERE id = ?'),
     taskUnnotified: db.prepare(
       "SELECT * FROM tasks WHERE status != 'running' AND notified_at IS NULL ORDER BY id",
+    ),
+
+    onceInsert: db.prepare(
+      `INSERT INTO once_tasks (id, due_at, kind, text, chat_id, status, created_at)
+       VALUES (?, ?, ?, ?, ?, 'pending', ?)`,
+    ),
+    onceGet: db.prepare('SELECT * FROM once_tasks WHERE id = ?'),
+    onceByStatus: db.prepare(
+      'SELECT * FROM once_tasks WHERE status = ? ORDER BY due_at ASC, created_at ASC LIMIT ?',
+    ),
+    onceAll: db.prepare('SELECT * FROM once_tasks ORDER BY due_at ASC, created_at ASC LIMIT ?'),
+    onceDue: db.prepare(
+      "SELECT * FROM once_tasks WHERE status = 'pending' AND due_at <= ? ORDER BY due_at ASC LIMIT ?",
+    ),
+    onceClaim: db.prepare(
+      "UPDATE once_tasks SET status = 'sending', note = ? WHERE id = ? AND status = 'pending'",
+    ),
+    onceFinish: db.prepare(
+      'UPDATE once_tasks SET status = ?, fired_at = ?, note = ? WHERE id = ?',
+    ),
+    onceCancel: db.prepare(
+      "UPDATE once_tasks SET status = 'canceled', note = ? WHERE id = ? AND status = 'pending'",
+    ),
+    onceRecoverSending: db.prepare(
+      "UPDATE once_tasks SET status = 'fired', fired_at = ?, note = ? WHERE status = 'sending'",
     ),
   };
 
@@ -310,6 +352,46 @@ export function createStore(dbPath, historyLimit = () => config.agent.historyMes
 
     markTaskNotified(id) {
       stmts.taskMarkNotified.run(Date.now(), Date.now(), id);
+    },
+
+    /* ---- one-off scheduled reminders ---- */
+    createOnceTask({ id, dueAt, kind = 'text', text, chatId = null, createdAt = Date.now() }) {
+      stmts.onceInsert.run(id, dueAt, kind, text, chatId, createdAt);
+      return stmts.onceGet.get(id);
+    },
+
+    getOnceTask(id) {
+      return stmts.onceGet.get(id) ?? null;
+    },
+
+    onceTasksByStatus(status, limit = 100) {
+      return stmts.onceByStatus.all(status, limit);
+    },
+
+    allOnceTasks(limit = 200) {
+      return stmts.onceAll.all(limit);
+    },
+
+    dueOnceTasks(now = Date.now(), limit = 50) {
+      return stmts.onceDue.all(now, limit);
+    },
+
+    /** Conditional claim; true only for the one caller that flipped pending→sending. */
+    claimOnceTask(id, note = null) {
+      return Number(stmts.onceClaim.run(note, id).changes) === 1;
+    },
+
+    finishOnceTask(id, { status, firedAt = null, note = null }) {
+      stmts.onceFinish.run(status, firedAt, note, id);
+    },
+
+    cancelOnceTask(id, note = null) {
+      return Number(stmts.onceCancel.run(note, id).changes) === 1;
+    },
+
+    /** Startup: rows stuck in `sending` predate a crash, treat them as delivered. */
+    recoverSendingOnceTasks(note = null, firedAt = Date.now()) {
+      return Number(stmts.onceRecoverSending.run(firedAt, note).changes);
     },
 
     close() {

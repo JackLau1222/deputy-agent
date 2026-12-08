@@ -64,6 +64,13 @@ function csv(value) {
   return value ? value.split(',').map((s) => s.trim()).filter(Boolean) : [];
 }
 
+/** A non-negative finite number from env, or `fallback` when unset/invalid. */
+function nonNegativeNumber(value, fallback) {
+  if (value === undefined || value === '') return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
 loadEnvChain();
 
 const DATA_DIR = path.join(ROOT, 'state');
@@ -107,6 +114,11 @@ export const config = {
   schedule: {
     enabled: process.env.SCHEDULE_ENABLED !== '0',
     jiraDailyTime: process.env.JIRA_DAILY_TIME || '08:00',
+    /**
+     * One-off reminders: how late a missed trigger may still be delivered.
+     * Past this it becomes `missed` and is never sent. Default 30 minutes.
+     */
+    onceGraceMs: nonNegativeNumber(process.env.ONCE_CATCHUP_GRACE_MINUTES, 30) * 60_000,
   },
 
   ws: { enabled: process.env.WS_ENABLED !== '0' },

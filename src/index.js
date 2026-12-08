@@ -8,6 +8,7 @@ import { runAgent } from './agent-loop.js';
 import { startScheduler, stopScheduler } from './scheduler.js';
 import { buildDailyJiraReport } from './daily-report.js';
 import { createDailyReportJob } from './daily-job.js';
+import { createOnceTaskRegistry } from './once-tasks.js';
 import { startPoller } from './poller.js';
 import { listSessions, sessionLabel, resolveSession } from './dsh.js';
 import { startWatcher, addWatch, removeWatch, watchedSessions } from './watcher.js';
@@ -504,7 +505,27 @@ async function main() {
     sendText,
     resolveChatId: () => config.adminChatId || store.getJson('last_chat_id'),
   });
-  startScheduler(runDailyReport);
+
+  // One-off reminders share the scheduler tick but keep their own persisted
+  // state, so the daily job above is completely unaffected by them.
+  const onceTasks = createOnceTaskRegistry(store, { graceMs: config.schedule.onceGraceMs });
+  if (config.schedule.enabled) {
+    const recovered = onceTasks.recoverStale();
+    log.info(
+      `一次性任务已启用：补发宽限 ${Math.round(config.schedule.onceGraceMs / 60_000)} 分钟` +
+        (recovered ? `，回收 ${recovered} 条中断任务（按已发送处理）` : ''),
+    );
+  }
+
+  startScheduler(runDailyReport, {
+    once: {
+      tick: () =>
+        onceTasks.runDue({
+          send: sendText,
+          resolveChatId: () => config.adminChatId || store.getJson('last_chat_id'),
+        }),
+    },
+  });
 
   startWatcher({
     notify: async (text) => {

@@ -163,6 +163,24 @@ pane → pid → dsh 会话的对应关系只解析一次并落库（`herdr pane
 
 机器人没法汇报自己的重启——它就是被重启的那个。所以 `confirm` 会 `systemd-run` 拉起一个**脱离 bot 的 updater**：它重启服务、轮询 sqlite 里的 `boots.healthy_at`（新进程自己写完健康标记），成功就标记 `applied`，超时就 `git reset --hard` 回滚。下一次启动时 bot 读结果并推消息。
 
+## 一次性定时任务
+
+每日 Jira 日报是「每天固定时刻」的重复任务；「到某个时刻只提醒一次」用 CLI 登记：
+
+```bash
+node scripts/once.mjs add --at "2026-12-09 16:00" --text "开周会" --dry-run   # 预演，不写盘
+node scripts/once.mjs add --at "2026-12-09 16:00" --text "开周会"
+node scripts/once.mjs list          # 只看待触发
+node scripts/once.mjs list --all    # 含已发送 / 已错过 / 已取消
+node scripts/once.mjs cancel <id>
+node scripts/once.mjs run --dry-run # 打印「本应发送什么」，不调飞书
+```
+
+- 时间是**服务器本地时区**、精确到分钟；落 sqlite 的 `once_tasks` 表，重启不丢。
+- daemon 的 20s tick 顺带检查到期任务；发完置 `fired`，**不会重复发送**（发送前先 `pending → sending` 条件抢占，重启时残留的 `sending` 按已发送回收）。
+- 错过补发：默认宽限 30 分钟（`ONCE_CATCHUP_GRACE_MINUTES`）；宽限内补发一次并在正文末尾标注原定时间，超出宽限标 `missed`、永不发送。
+- 投递默认 `ADMIN_CHAT_ID`（或最近会话），`--chat oc_xxx` 可指定。
+
 ## 对话指令
 
 | 指令 | 作用 |
@@ -188,6 +206,7 @@ src/
   store.js        sqlite：事件去重 / 会话历史 / kv / 运行记录
   queue.js        按会话串行队列
   scheduler.js    每日定时触发
+  once-tasks.js   一次性定时任务（本地时间解析 / 落库 / 抢占发送）
   daily-report.js Jira 快照 diff + 生成日报
   selftest.js     不开飞书的本地自检
 ```
@@ -205,7 +224,7 @@ src/
 - **覆盖闸门**：`scripts/check-req-coverage.mjs` 校验「需求 ↔ 测试」双向完整，缺任一边直接退出码 1。
 
 ```bash
-npm test            # 37 个用例
+npm test            # 93 个用例
 npm run check:req   # 需求↔测试双向覆盖
 npm run verify      # 两者都跑（提交前建议）
 ```

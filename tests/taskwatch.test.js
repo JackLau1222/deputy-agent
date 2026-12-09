@@ -5,7 +5,40 @@ import os from 'node:os';
 import path from 'node:path';
 import { createStore } from '../src/store.js';
 import { createTaskRegistry, TASK_DONE, TASK_GONE } from '../src/tasks.js';
-import { watchOnce } from '../src/taskwatch.js';
+import { watchOnce, terminalStatus } from '../src/taskwatch.js';
+
+test('[REQ-033] terminal task lifecycle consults only private markers, never herdr or dsh', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'deputy-markers-'));
+  const store = createStore(path.join(dir, 'test.db'));
+  t.after(() => { store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const tasks = createTaskRegistry(store, { timeoutMs: 65_000 });
+  const make = (name) => tasks.create({ paneId: `terminal:${name}`, name, task: name, chatId: 'oc_1' });
+  const done = make('done'), bad = make('bad'), closed = make('closed'), missing = make('missing'), live = make('live');
+  fs.writeFileSync(path.join(dir, 'done.done.json'), '{"exitCode":0}');
+  fs.writeFileSync(path.join(dir, 'bad.done.json'), '{"exitCode":143}');
+  fs.writeFileSync(path.join(dir, 'closed.pid'), '112');
+  fs.writeFileSync(path.join(dir, 'live.pid'), '113');
+  const opts = { dir, kill: (pid, sig) => {
+    assert.equal(sig, 0);
+    if (pid === 112) throw Object.assign(Error(), { code: 'ESRCH' });
+    throw Object.assign(Error(), { code: 'EPERM' });
+  } };
+  assert.deepEqual(terminalStatus('../escape', opts), { pid: null });
+  const avoid = () => assert.fail('must not inspect herdr/dsh for terminal-only tasks');
+  const tick = (age) => watchOnce(tasks, { now: live.created_at + age, listAgentsFn: avoid, panePidFn: avoid, sessionsFn: avoid,
+    terminalStatusFn: (id) => terminalStatus(id, opts) });
+  assert.equal((await tick(1000)).finished.length, 3);
+  assert.equal(tasks.get(done.id).reason, 'completed');
+  assert.equal(tasks.get(bad.id).reason, 'exit-143');
+  assert.equal(tasks.get(closed.id).reason, 'closed');
+  assert.equal(tasks.get(closed.id).status, TASK_GONE);
+  assert.equal(tasks.get(missing.id).status, 'running');
+  await tick(31_000);
+  assert.equal(tasks.get(missing.id).reason, 'no-pid');
+  assert.equal(tasks.get(live.id).status, 'running');
+  await tick(66_000);
+  assert.equal(tasks.get(live.id).status, 'timeout');
+});
 
 /**
  * The supervisor is driven with fake herdr/dsh signals: what matters is that

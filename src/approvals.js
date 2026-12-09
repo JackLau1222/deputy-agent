@@ -44,7 +44,7 @@ export function summarizeToolAction(tool, input = {}) {
     return `向飞书会话 ${input.chat_id ?? '（当前会话）'} 发送：${preview(input.text, 120)}`;
   }
   if (tool === 'spawn_agent') {
-    return `启动 agent ${input.name ?? '（自动命名）'}：${preview(input.task, 120)}`;
+    return `启动 agent${input.agent ? ` [${input.agent}]` : ''}${input.model ? ` (${input.model})` : ''} ${input.name ?? '（自动命名）'}：${preview(input.task, 120)}`;
   }
   if (tool === 'bash') return `执行 shell 命令：${preview(input.command, 120)}`;
   return `执行 ${tool} ${JSON.stringify(input).slice(0, 140)}`;
@@ -86,6 +86,8 @@ export function describeToolAction(tool, input = {}) {
     case 'spawn_agent':
       return [
         `启动 agent：${input.name ?? '（自动命名）'}`,
+        ...(input.agent ? [`代理：${input.agent}`] : []),
+        ...(input.model ? [`模型：${input.model}`] : []),
         `目录：${input.cwd || config.workspace}${input.split ? '（分屏）' : ''}`,
         ...(input.artifact ? [`产物：${input.artifact}`] : []),
         `任务：\n${preview(input.task, 1500)}`,

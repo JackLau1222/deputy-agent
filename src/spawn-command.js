@@ -12,6 +12,8 @@
 const FLAGS_WITH_VALUE = new Map([
   ['--cwd', 'cwd'],
   ['-c', 'cwd'],
+  ['--agent', 'agent'],
+  ['--model', 'model'],
   ['--name', 'name'],
   ['-n', 'name'],
 ]);
@@ -65,7 +67,8 @@ export function parseSpawnArgs(input) {
 
 export const SPAWN_USAGE = [
   '用法：',
-  '· /new <任务>                  在 herdr 新开一个 agent 跑这项任务',
+  '· /new <任务>                  在 herdr 或 macOS 终端窗口启动 agent',
+  '· /new --agent <grok|claude|codex> --model <模型> <任务>',
   '· /new --cwd <目录> <任务>     指定工作目录',
   '· /new --split <任务>          在当前 pane 分屏，而不是新开 tab',
   '· /new --name <名字> <任务>    自定义 agent 名字',

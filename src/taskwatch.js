@@ -1,4 +1,7 @@
 import { log } from './log.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import { config } from './config.js';
 import { listAgentsAsync, panePidAsync } from './herdr.js';
 import { listSessions, findSessionByPid, readCompletion } from './dsh.js';
 import {
@@ -6,6 +9,7 @@ import {
   buildTaskNotice,
   statArtifact,
   TASK_RUNNING,
+  TASK_DONE, TASK_GONE, TASK_TIMEOUT,
 } from './tasks.js';
 
 /**
@@ -32,6 +36,32 @@ import {
 /** Give up delivering after this many failures instead of retrying forever. */
 const MAX_DELIVER_ATTEMPTS = 5;
 const attempts = new Map();
+
+export function terminalStatus(spawnId, { dir = path.join(config.dataDir, 'spawns'), kill = process.kill } = {}) {
+  if (!/^[a-zA-Z0-9_-]+$/.test(spawnId)) return { pid: null };
+  const prefix = path.join(dir, spawnId);
+  const read = (suffix) => {
+    try { return fs.readFileSync(prefix + suffix, 'utf8'); }
+    catch (e) { if (e.code === 'ENOENT') return ''; throw e; }
+  };
+  const pid = Number(read('.pid'));
+  let alive = false;
+  if (Number.isSafeInteger(pid) && pid > 0) {
+    try { kill(pid, 0); alive = true; }
+    catch (e) { if (e.code !== 'ESRCH' && e.code !== 'EPERM') throw e; alive = e.code === 'EPERM'; }
+  }
+  // Read completion last: the launcher publishes it atomically before removing the pid.
+  const done = read('.done.json');
+  return { pid: pid > 0 ? pid : null, alive, exitCode: done ? JSON.parse(done).exitCode : undefined };
+}
+
+function terminalOutcome({ exitCode, pid, alive }, age, timeoutMs) {
+  if (Number.isInteger(exitCode)) return { status: TASK_DONE, reason: exitCode === 0 ? 'completed' : `exit-${exitCode}`, result: `终端窗口会话已结束（exit ${exitCode}）` };
+  if (pid && !alive) return { status: TASK_GONE, reason: 'closed', result: '终端窗口已关闭' };
+  if (!pid && age > 30_000) return { status: TASK_GONE, reason: 'no-pid', result: '终端启动后未检测到进程' };
+  if (age > timeoutMs) return { status: TASK_TIMEOUT, reason: 'timeout', result: '终端会话跟踪超时' };
+  return null;
+}
 
 /** Resolve pane → pid → dsh session. Persisted, so it is only done once. */
 async function resolveSession(task, { panePidFn, sessionsFn }) {
@@ -91,6 +121,7 @@ export async function watchOnce(tasks, deps = {}) {
     listAgentsFn = listAgentsAsync,
     panePidFn = panePidAsync,
     sessionsFn = listSessions,
+    terminalStatusFn = terminalStatus,
     completionFn = readCompletion,
   } = deps;
 
@@ -105,11 +136,28 @@ export async function watchOnce(tasks, deps = {}) {
   result.checked = running.length;
   if (!running.length) return result;
 
+  const finish = async (task, outcome) => {
+    tasks.finish(task.id, outcome);
+    Object.assign(task, outcome);
+    result.finished.push({ id: task.id, state: outcome.status });
+    await deliver(task, tasks, notify);
+  };
+  const herdrTasks = [];
+  for (const task of running) {
+    if (!String(task.pane_id || '').startsWith('terminal:')) { herdrTasks.push(task); continue; }
+    try {
+      const status = await terminalStatusFn(task.pane_id.slice('terminal:'.length));
+      const outcome = terminalOutcome(status, now - task.created_at, tasks.timeoutMs);
+      if (outcome) await finish(task, outcome);
+    } catch (e) { log.warn(`任务 #${task.id} 终端状态读取失败：${e.message}`); }
+  }
+  if (!herdrTasks.length) return result;
+
   const { agents } = await listAgentsFn();
   const byPane = new Map(agents.map((a) => [a.paneId, a]));
   const sessions = sessionsFn();
 
-  for (const task of running) {
+  for (const task of herdrTasks) {
     const agent = task.pane_id ? byPane.get(task.pane_id) ?? null : null;
 
     // Learn which dsh session this pane owns. Only possible while it runs.
@@ -147,13 +195,7 @@ export async function watchOnce(tasks, deps = {}) {
 
     const reply = completion.reply ?? '';
     const reason = completion.turnEnd?.data?.reason?.kind ?? 'completed';
-    tasks.finish(task.id, { status: state, result: reply, reason });
-    task.status = state;
-    task.result = reply;
-    task.reason = reason;
-    result.finished.push({ id: task.id, state });
-
-    await deliver(task, tasks, notify);
+    await finish(task, { status: state, result: reply, reason });
   }
 
   return result;

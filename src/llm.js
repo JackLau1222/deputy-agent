@@ -62,6 +62,7 @@ export function buildRequestBody({
  * Retry-After when present). Non-retryable 4xx errors fail immediately.
  */
 export async function createMessage({
+  model,
   system,
   messages,
   tools,
@@ -72,7 +73,7 @@ export async function createMessage({
   sleepImpl = defaultSleep,
   maxAttempts = 4,
 }) {
-  const body = buildRequestBody({ system, messages, tools, toolChoice, maxTokens, promptCache });
+  const body = buildRequestBody({ model: model || undefined, system, messages, tools, toolChoice, maxTokens, promptCache });
 
   let lastError;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {

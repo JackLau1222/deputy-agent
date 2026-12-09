@@ -134,6 +134,7 @@ export async function runAgent({
 
   const call = async (msgs, opts = {}) => {
     const resp = await callModel({
+      ...(ctx?.model ? { model: ctx.model } : {}),
       system,
       messages: msgs,
       tools: opts.tools ?? tools,

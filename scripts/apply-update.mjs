@@ -15,6 +15,8 @@ import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
+import { DEFAULT_LABEL, buildLaunchctlArgs } from './service.mjs';
 
 const REPO = path.resolve(import.meta.dirname, '..');
 const DB = path.join(REPO, 'state', 'deputy-agent.db');
@@ -30,13 +32,15 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-function systemctl(args) {
+export function restartService({ platform = process.platform, uid = process.getuid?.(),
+  label = process.env.DEPUTY_LAUNCHD_LABEL || DEFAULT_LABEL, run = spawnSync } = {}) {
   const env = { ...process.env };
-  if (!env.XDG_RUNTIME_DIR && typeof process.getuid === 'function') {
-    env.XDG_RUNTIME_DIR = `/run/user/${process.getuid()}`;
-  }
-  const res = spawnSync('systemctl', ['--user', ...args], { encoding: 'utf8', env, timeout: 60_000 });
-  return { ok: res.status === 0, out: (res.stdout ?? '').trim(), err: (res.stderr ?? '').trim() };
+  if (platform !== 'darwin' && uid != null) env.XDG_RUNTIME_DIR ||= `/run/user/${uid}`;
+  const [bin, args] = platform === 'darwin'
+    ? ['launchctl', buildLaunchctlArgs('restart', { uid, label })]
+    : ['systemctl', ['--user', 'restart', UNIT]];
+  const res = run(bin, args, { encoding: 'utf8', env, timeout: 60_000 });
+  return { ok: res.status === 0, out: (res.stdout ?? '').trim(), err: res.error?.message || (res.stderr ?? '').trim() };
 }
 
 function git(args) {
@@ -66,7 +70,7 @@ async function main() {
   const startBoot = maxBoot();
   note(`#${id} 提交 ${rec.head_after ?? '?'}，开始重启（boot 基线 ${startBoot}）`);
 
-  const first = systemctl(['restart', UNIT]);
+  const first = restartService();
   if (!first.ok) note(`重启命令返回非 0：${first.err.slice(0, 200)}`);
 
   const deadline = Date.now() + HEALTH_TIMEOUT_MS;
@@ -88,7 +92,7 @@ async function main() {
   }
 
   const restoreBoot = maxBoot();
-  systemctl(['restart', UNIT]);
+  restartService();
 
   const rollbackDeadline = Date.now() + HEALTH_TIMEOUT_MS;
   while (Date.now() < rollbackDeadline) {
@@ -104,7 +108,7 @@ async function main() {
   note(`#${id} 已回滚，但旧版本也没起来——需要人工检查`);
 }
 
-main()
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) main()
   .then(() => process.exit(0))
   .catch((err) => {
     note(`失败：${err?.message ?? err}`);

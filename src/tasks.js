@@ -101,7 +101,8 @@ export function buildTaskNotice(task, { state, reason = 'completed', reply = '',
 
   if (state === TASK_GONE) {
     return [
-      `⚠️ 任务 #${id} 的 pane 已经不在了（${task?.pane_id ?? '?'}），没等到完成记录`,
+      String(task?.pane_id).startsWith('terminal:') ? `⚠️ 任务 #${id} 的终端会话已丢失` :
+        `⚠️ 任务 #${id} 的 pane 已经不在了（${task?.pane_id ?? '?'}），没等到完成记录`,
       `目录 ${dir}`,
       '',
       reply ? unwrap(reply) : `原任务：${String(task?.task ?? '').slice(0, 200)}`,

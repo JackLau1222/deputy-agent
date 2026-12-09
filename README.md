@@ -25,7 +25,7 @@
 2. **上游 MCP 服务**（本机 systemd）：
    - `lark-mcp` → `http://127.0.0.1:3001/mcp`
    - `mcp-atlassian` → `http://127.0.0.1:3002/mcp`
-3. **模型网关**：Anthropic Messages 协议，密钥默认从 `~/.dsh/.credentials.yaml` 的 `CVIAUTO_API_KEY` 兜底读取。
+3. **对话后端**：`llm` 使用 Anthropic Messages 网关（`CVIAUTO_API_KEY` 可从 `~/.dsh/.credentials.yaml` 兜底读取）；本地 CLI 后端则需要相应的可执行文件和登录凭证，不需要网关密钥。
 
 ## 配置
 
@@ -37,6 +37,10 @@ $EDITOR ~/.config/deputy-agent/deputy-agent.env
 
 `LARK_APP_ID` / `LARK_APP_SECRET` 会自动从 `~/.config/lark-mcp/lark-mcp.env` 兜底读取。
 
+`AGENT_BACKEND` 可选 `llm`（默认）、`grok`、`claude`、`codex`、`custom`。各 CLI 后端直接使用本机权限，不经过 deputy 的工具审批闸门。建议配置 `ALLOWED_OPEN_IDS` 和 `ADMIN_OPEN_IDS`。自定义后端使用 `AGENT_CUSTOM_BIN` 和 `AGENT_CUSTOM_ARGS_JSON`（字符串数组，逐项替换 `{prompt}`、`{cwd}`、`{model}`、`{session}`，不经过 shell）。
+
+在私聊中发 `/agent` 查看后端和可用性，`/agent codex` 切换；配置了管理员时仅管理员能切换。`/model` 查看模型，`/model <模型名>` 设置，`/model reset` 恢复默认。设置按会话和后端隔离，不会丢失 CLI 会话。`MODEL_CHOICES` 可设置模型白名单；未设置时，Grok 尝试列出本地模型。`/reset` 则清空对话及各 CLI 续接记录。
+
 ## 本地验证（不经过飞书）
 
 ```bash
@@ -46,6 +50,20 @@ node src/selftest.js --report                     # 生成一次日报（见下�
 ```
 
 ## 部署
+
+macOS：使用实际运行服务的 Node（建议 v22.22.3）安装用户 LaunchAgent：
+
+```bash
+node scripts/service.mjs install
+node scripts/service.mjs status
+node scripts/service.mjs restart
+node scripts/service.mjs stop       # 本次登录会话内卸载；start 可重新加载
+node scripts/service.mjs uninstall  # 移除自动启动
+```
+
+登录图形桌面后启动（不是未登录时的系统守护进程）；异常退出后由 launchd 重新拉起。日志在 `~/Library/Logs/deputy-agent/{out,err}.log`。若仓库在 `~/Documents` 且报 `EPERM`，检查 macOS 隐私与安全性中的文件访问权限，或从非受保护的目录部署。升级/移动 Node 或仓库后需重新 install。launchd 不加载交互 shell 的环境，请把代理和 CLI 认证变量放在 `.env` 或 `deputy-agent.env` 中；安装只会复制不含 `@` 的代理变量到 plist。
+
+Linux：
 
 ```bash
 systemctl --user daemon-reload
@@ -65,23 +83,26 @@ journalctl --user -u deputy-agent -f
 
 ## 远程查看 / 指挥本机 agent
 
-人不在电脑旁时，可以直接在飞书里看本机正在跑的 dsh 会话，并给它们下新指令。
+人不在电脑旁时，可以直接在飞书里看本机正在跑的所有 agent 会话（`grok`、`dsh`、`claude`、`codex`），并查看进度、监听或下发后续指令。
 
 | 能力 | 实现来源 |
 |---|---|
-| 会话发现 | `~/.dsh-tui/inject/servers.json`（pid / sessionId / cwd / socketPath） |
-| 读进度 | `~/.dsh/sessions/<cwd-slug>/<sessionId>/session.v4.jsonl.zstd` —— 该文件是**多次 flush 拼接的 zstd 帧序列**，需按帧从尾部解压（`zstdDecompressSync` 只能读第一帧） |
-| 下指令 | Unix socket `~/.dsh-tui/inject/<sessionId>.sock`，发送 `prompt.append` + `prompt.submit` |
+| 会话发现 | `~/.grok/active_sessions.json`（Grok Build）、`~/.dsh-tui/inject/servers.json`（dsh）、交互式 `claude` / `codex` 进程 + `tasks` 后台任务 |
+| 读进度 | `grok export <sessionId>`、dsh 多帧 zstd 转录、Claude / Codex JSONL 转录 |
+| 下指令 | dsh 走 Unix socket 注入；`grok` / `claude` / `codex` 走 `-r` / `resume` 续接会话 |
 
 用法：
 
-- `/agents` —— 列出所有在跑的会话（不走大模型，秒回）
-- 「看下 herdr 在干什么」→ `agent_status`：最后一条用户指令、最后一条助手回复、最近工具调用、是否挂着后台任务
-- 「让 cameraservice 那个先跑一遍构建」→ `agent_send`：写入它的输入框并回车（写操作，会先跟你确认）
+- `/agents` —— 列出本机所有在跑的会话与后台任务（不走大模型，秒回）
+- `/status <id或目录>` —— 查看指定会话最近一次用户指令、助手回复与工具活动
+- `/watch <id或目录>` / `/unwatch <id或目录>` —— 监听任意本机会话，每轮完成后推送摘要
+- `/send <id或目录> <指令>` —— 直接向指定会话下发后续指令
 
-会话用 **id 前缀**（`d0d1748a`）或**工作目录片段**（`herdr`、`cameraservice`）指代；片段匹配到多个会列出候选让你选。
+会话用 **id 前缀**（`2db2d573`）、**工作目录片段**（`deputy-agent`、`ffmpeg-webrtc`）或 **pid** 指代；片段匹配到多个会列出候选让你选。
 
-## 在 herdr 里开新 agent 跑任务
+## 启动独立 agent：herdr 或 macOS 终端
+
+飞书 `/new --agent claude --model <模型> <任务>` 可覆盖启动代理和模型。不指定时沿用对话的 Grok/Claude/Codex，否则用 `SPAWN_AGENT`；不把网关模型传给 CLI。`SPAWN_MODE=auto` 优先 herdr，无 herdr 的 macOS 使用新终端窗口，也可明确设为 `terminal` 或 `herdr`。`SPAWN_TERMINAL_APP` 默认 `Terminal`。终端模式仅跟踪交互进程/窗口退出，不会在每轮回复后推送结论；`/agents` 和 `/tasks` 可查看运行状态。
 
 ```bash
 node scripts/spawn-agent.mjs "把 docs/design 补上 platform 层说明"
@@ -120,7 +141,7 @@ pane → pid → dsh 会话的对应关系只解析一次并落库（`herdr pane
 
 飞书里：
 
-- `/new <任务>` —— 新开 agent，**跑完自动把结论推给你**
+- `/new <任务>` —— 新开 agent；herdr 跟踪轮次完成，终端模式跟踪会话退出
 - `/tasks` —— 看所有后台任务
 - `/task <id>` —— 看某个任务的原任务与结论
 
@@ -161,7 +182,7 @@ pane → pid → dsh 会话的对应关系只解析一次并落库（`herdr pane
 
 ### 为什么重启要交给外部进程
 
-机器人没法汇报自己的重启——它就是被重启的那个。所以 `confirm` 会 `systemd-run` 拉起一个**脱离 bot 的 updater**：它重启服务、轮询 sqlite 里的 `boots.healthy_at`（新进程自己写完健康标记），成功就标记 `applied`，超时就 `git reset --hard` 回滚。下一次启动时 bot 读结果并推消息。
+机器人没法汇报自己的重启——它就是被重启的那个。所以 `confirm` 会拉起一个**脱离 bot 的 updater**（Linux 优先用 `systemd-run`，macOS 直接 detach）：它重启服务、轮询 sqlite 里的 `boots.healthy_at`（新进程自己写完健康标记），成功就标记 `applied`，超时就 `git reset --hard` 回滚。下一次启动时 bot 读结果并推消息。
 
 ## 一次性定时任务
 
@@ -185,7 +206,8 @@ node scripts/once.mjs run --dry-run # 打印「本应发送什么」，不调飞
 
 | 指令 | 作用 |
 |---|---|
-| `/agents` | 列出本机正在运行的 dsh 会话 |
+| `/agents` | 列出本机正在运行的 dsh 会话及后台任务 |
+| `/agent`、`/model` | 查看或切换当前会话的后端和模型 |
 | `/report` | 立刻生成一次 Jira 日报，不等定时 |
 | `/reset` | 清空本会话上下文 |
 | `/whoami` | 查看 open_id / chat_id |
@@ -214,7 +236,7 @@ src/
 ## 开发约定
 
 - **Commit message 用英文**（标题 + 正文），遵循 Conventional Commits：`feat:` / `fix:` / `refactor:` / `docs:` / `chore:`
-- 改动只在 `src/` 里，改完 `systemctl --user restart deputy-agent` 生效
+- 改完验证后重启服务生效：Linux 用 `systemctl --user restart deputy-agent`，macOS 用 `node scripts/service.mjs restart`
 - 密钥只写在 `~/.config/deputy-agent/deputy-agent.env`（600），不进仓库
 
 ## 需求与回归测试

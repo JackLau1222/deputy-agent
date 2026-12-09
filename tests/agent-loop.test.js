@@ -3,6 +3,19 @@ import assert from 'node:assert/strict';
 import { runAgent, budgetNudge, EXHAUSTED_INSTRUCTION } from '../src/agent-loop.js';
 import { AGENTS } from '../src/agents.js';
 
+test('[REQ-032] agent forwards only explicit model overrides', async () => {
+  for (const ctx of [{}, { model: 'chat-specific' }]) {
+    let calls = 0;
+    await runAgent({ agentName: 'proxy', task: 'hello', ctx, callModel: async (args) => {
+      calls++;
+      assert.equal(Object.hasOwn(args, 'model'), Object.hasOwn(ctx, 'model'));
+      assert.equal(args.model, ctx.model);
+      return { content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' };
+    } });
+    assert.equal(calls, 1);
+  }
+});
+
 /**
  * These tests drive the loop with a fake model, so the two behaviours that
  * matter — telling the model its budget is nearly gone, and turning an

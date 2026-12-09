@@ -18,8 +18,78 @@ import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import os from 'node:os';
+import fs from 'node:fs';
 
 const DEFAULT_CMD = 'dsh dsh-tui';
+
+export const shellQuote = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
+
+export function resolveSpawnMode({ mode = 'auto', platform = process.platform, hasHerdr }) {
+  if (mode === 'herdr' || (mode === 'auto' && hasHerdr)) return 'herdr';
+  if ((mode === 'auto' || mode === 'terminal') && platform === 'darwin') return 'terminal';
+  throw new Error(mode === 'auto' ? '未找到 herdr；终端窗口仅支持 macOS' :
+    mode === 'terminal' ? '终端窗口模式仅支持 macOS' : `不支持的启动模式：${mode}`);
+}
+
+export function buildInteractiveAgentCmd({ agent = 'grok', bin, model, task, cmd }) {
+  // Only cmd from the operator's configuration is a shell fragment.
+  if (cmd) return `${cmd} ${shellQuote(task)}`;
+  if (!['grok', 'claude', 'codex'].includes(agent)) throw new Error(`不支持的交互 agent：${agent}`);
+  return [shellQuote(bin || agent), ...(model ? [agent === 'claude' ? '--model' : '-m', shellQuote(model)] : []),
+    ...(agent !== 'grok' || String(task).startsWith('-') ? ['--'] : []), shellQuote(task)].join(' ');
+}
+
+export function buildTerminalLauncherScript({ cwd, agentCmd, pidFile, doneFile, pathEnv }) {
+  const searchPath = [path.join(os.homedir(), '.local/bin'), path.dirname(process.execPath),
+    '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin', pathEnv].filter(Boolean).join(':');
+  return `#!/bin/zsh
+export PATH=${shellQuote(searchPath)}
+umask 077
+DONE_WRITTEN=0
+RC=0
+finish() {
+  [ "$DONE_WRITTEN" -eq 1 ] && return
+  DONE_WRITTEN=1
+  printf '{"exitCode":%d,"endedAt":%s000}\\n' "$RC" "$(date +%s)" > ${shellQuote(doneFile + '.tmp')}
+  mv -f ${shellQuote(doneFile + '.tmp')} ${shellQuote(doneFile)}
+  rm -f ${shellQuote(pidFile)}
+}
+trap 'finish' EXIT
+trap 'RC=129; exit 129' HUP
+trap 'RC=130; exit 130' INT
+trap 'RC=143; exit 143' TERM
+cd ${shellQuote(cwd)} || { RC=1; exit 1; }
+printf '%d\\n' "$$" > ${shellQuote(pidFile)}
+${agentCmd}
+RC=$?
+exit "$RC"
+`;
+}
+
+function executable(bin) {
+  return process.env.PATH?.split(path.delimiter).some((dir) => {
+    try { fs.accessSync(path.join(dir, bin), fs.constants.X_OK); return true; } catch { return false; }
+  });
+}
+
+export function launchTerminal({ name, cwd, agent, model, bin, task, cmd, terminalApp = 'Terminal',
+  dir = path.join(import.meta.dirname, '..', 'state', 'spawns'), openImpl = spawnSync }) {
+  const spawnId = `${Date.now()}-${sanitizeName(name)}`;
+  const agentCmd = buildInteractiveAgentCmd({ agent, bin, model, task, cmd });
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const prefix = path.join(dir, spawnId);
+  const scriptPath = `${prefix}.command`;
+  fs.writeFileSync(scriptPath, buildTerminalLauncherScript({ spawnId, cwd, agentCmd,
+    pidFile: `${prefix}.pid`, doneFile: `${prefix}.done.json`, pathEnv: process.env.PATH }), { flag: 'wx', mode: 0o755 });
+  try {
+    const res = openImpl('open', ['-a', terminalApp, scriptPath], { encoding: 'utf8' });
+    if (res.error || res.status !== 0) throw new Error(`终端启动失败：${res.error?.message || res.stderr || res.status}`);
+  } catch (e) {
+    fs.unlinkSync(scriptPath);
+    throw e;
+  }
+  return { ok: true, mode: 'terminal', paneId: `terminal:${spawnId}`, tabId: null, name, cwd, agent, model: model || null, scriptPath };
+}
 
 function log(msg) {
   process.stderr.write(`[spawn] ${msg}\n`);
@@ -69,11 +139,14 @@ export function flattenTask(task) {
 }
 
 function parseArgs(argv) {
-  const opts = { task: '', cwd: '', name: '', split: false, direction: 'down', cmd: DEFAULT_CMD, wait: false, json: false, timeout: 90_000 };
+  const opts = { task: '', cwd: '', name: '', split: false, direction: 'down', cmd: '', agent: 'grok', mode: 'auto', wait: false, json: false, timeout: 90_000 };
   const rest = [];
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
+    if (a === '--') { rest.push(...argv.slice(i + 1)); break; }
     if (a === '--cwd') opts.cwd = argv[++i];
+    else if (['--agent', '--model', '--mode', '--bin'].includes(a)) opts[a.slice(2)] = argv[++i];
+    else if (a === '--terminal-app') opts.terminalApp = argv[++i];
     else if (a === '--name' || a === '-n') opts.name = argv[++i];
     else if (a === '--cmd') opts.cmd = argv[++i];
     else if (a === '--direction' || a === '-d') opts.direction = argv[++i];
@@ -93,7 +166,10 @@ function usage() {
 
   --cwd <path>        新 agent 的工作目录（默认：当前 pane 的 cwd）
   --name <name>       agent 名字（默认 spawn-<时分秒>）
-  --cmd "<command>"   启动命令（默认 "${DEFAULT_CMD}"）
+  --mode <mode>       auto | herdr | terminal（macOS）
+  --agent <agent>     grok | claude | codex
+  --model <model>     指定模型
+  --cmd "<command>"   自定义交互启动命令
   --split             在当前 pane 旁边分屏，而不是新开 tab
   --direction <d>     配合 --split：down | right（默认 down）
   --timeout <ms>      等待 agent 就绪的上限（默认 90000）
@@ -116,12 +192,13 @@ async function main() {
   const task = flattenTask(opts.task);
   const name = sanitizeName(opts.name, `spawn-${new Date().toTimeString().slice(0, 8).replace(/:/g, '')}`);
   const workspaceId = process.env.HERDR_WORKSPACE_ID || '';
+  const mode = resolveSpawnMode({ mode: opts.mode, hasHerdr: executable('herdr') });
 
   // Resolve cwd explicitly. Leaving it empty used to hand the decision to
   // herdr, which silently used whatever pane happened to be focused — the bot
   // then spawned agents in unrelated checkout directories. Never do that.
   let cwd = opts.cwd ? path.resolve(opts.cwd.replace(/^~(?=$|\/)/, os.homedir())) : '';
-  if (!cwd && process.env.HERDR_PANE_ID) {
+  if (!cwd && mode === 'herdr' && process.env.HERDR_PANE_ID) {
     try {
       const pane = herdr(['pane', 'get', process.env.HERDR_PANE_ID]).pane;
       cwd = pane?.foreground_cwd || pane?.cwd || '';
@@ -135,6 +212,14 @@ async function main() {
   if (!cwd) {
     throw new Error('无法确定工作目录：请用 --cwd 指定（或设置 AGENT_WORKSPACE）');
   }
+
+  if (mode === 'terminal') {
+    const res = launchTerminal({ ...opts, name, cwd, task: opts.task });
+    process.stdout.write(opts.json ? `${JSON.stringify(res)}\n` : `已在终端窗口启动 ${res.agent}：${res.name}\n`);
+    return;
+  }
+  const bootCmd = opts.cmd || (opts.agent === 'dsh' || executable('dsh') ? DEFAULT_CMD : '');
+  const command = bootCmd || buildInteractiveAgentCmd({ ...opts, task });
 
   let paneId;
   let tabId;
@@ -157,8 +242,8 @@ async function main() {
   log(`已创建 ${opts.split ? '分屏' : 'tab'}：pane=${paneId}${tabId ? ` tab=${tabId}` : ''}`);
 
   // Boot the agent inside that pane (shell → interactive agent).
-  herdr(['pane', 'run', paneId, ...opts.cmd.split(/\s+/)], { expectJson: false });
-  log(`已启动：${opts.cmd}`);
+  herdr(['pane', 'run', paneId, command], { expectJson: false });
+  log(`已启动：${bootCmd || opts.agent}`);
 
   const deadline = Date.now() + opts.timeout;
   let agent = '';
@@ -179,7 +264,7 @@ async function main() {
     log(`改名失败（不影响运行）：${err.message}`);
   }
 
-  herdr(['pane', 'run', paneId, task], { expectJson: false });
+  if (bootCmd) herdr(['pane', 'run', paneId, task], { expectJson: false });
   log(`任务已投递`);
 
   if (opts.wait) {
@@ -196,14 +281,14 @@ async function main() {
     }
     const tail = spawnSync('herdr', ['pane', 'read', paneId], { encoding: 'utf8' }).stdout ?? '';
     if (opts.json) {
-      process.stdout.write(`${JSON.stringify({ ok: true, paneId, tabId, name, cwd, status }, null, 0)}\n`);
+      process.stdout.write(`${JSON.stringify({ ok: true, mode, paneId, tabId, name, cwd, agent, status })}\n`);
     } else {
       process.stdout.write(`完成（状态 ${status}）\n\n${tail.split('\n').slice(-15).join('\n')}\n`);
     }
     return;
   }
 
-  const result = { ok: true, paneId, tabId, name, cwd, agent };
+  const result = { ok: true, mode, paneId, tabId, name, cwd, agent };
   if (opts.json) {
     process.stdout.write(`${JSON.stringify(result)}\n`);
   } else {

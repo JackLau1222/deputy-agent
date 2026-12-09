@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildNotice } from '../src/watcher.js';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createStore } from '../src/store.js';
+import { buildNotice, addWatch, watchSessionsOnce } from '../src/watcher.js';
 
 const session = { sessionId: 's-1', cwd: '/home/jack/Workspace/VQC0901', pid: 42 };
 
@@ -72,4 +76,53 @@ test('[REQ-008] 超长正文被截断并加省略号', () => {
   const body = notice.split('\n').at(-1);
   assert.ok(body.length <= 601, `正文应被截到 600 字，实际 ${body.length}`);
   assert.match(body, /…$/);
+});
+
+/* ------------------------------ REQ-035 ------------------------------ */
+
+test('[REQ-035] watchSessionsOnce 监听非 dsh 会话并在连续两拍签名稳定后推送一次通知', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'deputy-watch-'));
+  const store = createStore(path.join(dir, 'watch.db'));
+  try {
+    const grokSession = { sessionId: 'grok-watch-1', kind: 'grok', cwd: '/work/app', pid: 55 };
+    let replyText = 'initial reply';
+    let turnCount = 1;
+    const summarizeFn = () => ({
+      kind: 'grok',
+      cwd: '/work/app',
+      turnCount,
+      lastAssistantText: replyText,
+      lastEventAt: Date.now(),
+      recentTools: [],
+    });
+
+    addWatch(grokSession, { store, summarizeFn });
+
+    const notices = [];
+    const pending = new Map();
+    const notify = async (text) => notices.push(text);
+
+    // Unchanged initial reply does not notify.
+    await watchSessionsOnce([grokSession], notify, { store, summarizeFn, pending });
+    assert.equal(notices.length, 0);
+
+    // First sighting of new reply debounces until stable on next tick.
+    turnCount = 2;
+    replyText = 'new finished answer';
+    await watchSessionsOnce([grokSession], notify, { store, summarizeFn, pending });
+    assert.equal(notices.length, 0);
+
+    // Second tick with same digest pushes once.
+    await watchSessionsOnce([grokSession], notify, { store, summarizeFn, pending });
+    assert.equal(notices.length, 1);
+    assert.match(notices[0], /\[grok\].*app 跑完了/);
+    assert.match(notices[0], /new finished answer/);
+
+    // Third tick with no further change does not duplicate.
+    await watchSessionsOnce([grokSession], notify, { store, summarizeFn, pending });
+    assert.equal(notices.length, 1);
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

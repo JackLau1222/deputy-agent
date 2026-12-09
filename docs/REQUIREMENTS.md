@@ -36,6 +36,12 @@
 | REQ-027 | 命令路由、审批与提醒隔离 | 短命令和裸词别名不误匹配普通话语；自改管理限授权私聊；`/new` 和 `/approve` 仅绕过对应工具，执行失败明确告知；提醒查看和取消限当前会话（配置的通知会话可管理无归属提醒）；停用调度时警告；`/stats` 显示缓存命中率，`/health` 提示访问与调度配置，`/help` 由注册表生成 |
 | REQ-028 | SQLite 用量迁移、汇总与过期清理 | 既有数据库自动增加两项缓存计数列且保留旧记录；`runStats` 汇总请求、状态、token、缓存用量与平均耗时；`prune` 先终结过期的待审批单，再按阈值清理旧记录并保留近期记录 |
 | REQ-029 | 自改失败保留补丁与隔离文件，命令超时清理进程组 | 回滚时补丁包含白名单内新文件和所有已跟踪改动，还原跟踪文件，清理白名单内未跟踪文件，将其余未跟踪文件保存在 `state/selfedit/<id>-untracked/`；shell 和 verify 命令超时终止整个进程组（必要时升级 SIGKILL），输出按字节保留尾部 |
+| REQ-030 | 支持本地 `grok` CLI 作为对话后端（无需 `CVIAUTO_API_KEY`） | `AGENT_BACKEND=grok` 时 `assertConfig` 不要求 `CVIAUTO_API_KEY`；以 headless JSON 模式调用 `grok` 并按会话续接 `session_id`；解析回复正文、轮数与 token/cache 用量；进程超时或非零退出返回清晰错误 |
+| REQ-031 | `/agent` 按会话切换后端 | 私聊授权切换 llm、grok、claude、codex、custom；CLI 用 argv 数组调用，独立续接会话、归一化输出并提示不经过 deputy 的工具审批 |
+| REQ-032 | `/model` 按会话与后端选择或重置模型 | 支持模型列表、可选白名单、缺省回退；覆盖值传到 CLI 或网关及委派调用，不清空会话 |
+| REQ-033 | `/new` 支持 herdr 和 macOS 终端窗口 | 启动命令安全引用参数，终端脚本记录 pid 与退出状态；监督器无需 herdr 即可判定窗口会话结束、消失或超时 |
+| REQ-034 | macOS 登录自启和服务恢复 | launchd plist 转义 XML，RunAtLoad、KeepAlive、AbandonProcessGroup 生效；日志在 Library/Logs，仅复制不含凭证的代理；更新通过 launchctl 重启 |
+| REQ-035 | 跨代理本机会话发现、状态查看、监听与远程下发指令 | 统一发现 `grok`（`~/.grok/active_sessions.json`）、`dsh` 与交互式 `claude`/`codex` 进程；支持 id 前缀 / 目录片段 / pid 解析；支持解析 grok Markdown、codex rollout 与 claude JSONL 转录；`/agents`、`/status`、`/watch`、`/send` 及工具可覆盖任意本机会话，不依赖 `herdr`/`dsh` |
 
 ## 测试与需求的映射
 
@@ -66,3 +72,9 @@
 | REQ-027 | `tests/commands.test.js` |
 | REQ-028 | `tests/store.test.js` |
 | REQ-029 | `tests/selfedit.test.js`, `tests/proc.test.js` |
+| REQ-030 | `tests/grok-cli.test.js` |
+| REQ-031 | `tests/cli-agents.test.js`, `tests/commands.test.js` |
+| REQ-032 | `tests/commands.test.js`, `tests/llm.test.js`, `tests/agent-loop.test.js` |
+| REQ-033 | `tests/spawn.test.js`, `tests/taskwatch.test.js` |
+| REQ-034 | `tests/service.test.js` |
+| REQ-035 | `tests/sessions.test.js`, `tests/watcher.test.js`, `tests/commands.test.js` |

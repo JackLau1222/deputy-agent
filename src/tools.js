@@ -6,7 +6,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { config } from './config.js';
 import { log } from './log.js';
-import { listSessions, resolveSession, summarizeSession, injectPrompt, sessionLabel } from './dsh.js';
+import {
+  listAllSessions,
+  resolveSession,
+  summarizeSession,
+  sendToSession,
+  sessionLabel,
+} from './sessions.js';
 import { addWatch } from './watcher.js';
 import { store } from './store.js';
 import { createTaskRegistry, shortenPath, formatDuration } from './tasks.js';
@@ -476,21 +482,22 @@ export const TOOL_DEFS = {
     },
   },
 
-  /* ---- 本机正在运行的 dsh agent 会话（远程查看 / 下指令） ---- */
+  /* ---- 本机正在运行的 agent 会话（grok / dsh / claude / codex：远程查看 / 下指令） ---- */
   list_agents: {
     name: 'list_agents',
     parallelSafe: true,
     description:
-      '列出本机当前正在运行的 dsh agent 会话（含工作目录、运行时长、pid）。用户问"哪些 agent 在跑""几个任务"时用它。',
+      '列出本机当前正在运行的所有本地 agent 会话（grok / dsh / claude / codex，含工作目录、运行时长、pid）。用户问"哪些 agent 在跑""几个任务"时用它。',
     input_schema: { type: 'object', properties: {}, required: [] },
     async run() {
-      const sessions = listSessions();
-      if (!sessions.length) return { sessions: [], note: '当前没有正在运行的 dsh 会话' };
+      const sessions = listAllSessions();
+      if (!sessions.length) return { sessions: [], note: '当前没有正在运行的本地 agent 会话' };
       return {
         count: sessions.length,
         sessions: sessions.map((s) => ({
           id: s.sessionId.slice(0, 8),
           fullId: s.sessionId,
+          kind: s.kind,
           cwd: s.cwd,
           pid: s.pid,
           ageMin: s.ageMin,
@@ -504,11 +511,11 @@ export const TOOL_DEFS = {
     name: 'agent_status',
     parallelSafe: true,
     description:
-      '查看某个正在运行的 dsh agent 会话当前在干什么：最后一次用户指令、最后一次助手回复、最近调用的工具、是否有后台任务在跑。session 可传 id 前缀或工作目录片段。',
+      '查看某个正在运行的本地 agent 会话（grok / dsh / claude / codex）当前在干什么：最后一次用户指令、最后一次助手回复、最近调用的工具。session 可传 id 前缀、工作目录片段或 pid。',
     input_schema: {
       type: 'object',
       properties: {
-        session: { type: 'string', description: '会话 id 前缀，或工作目录里的片段（如 herdr、cameraservice）' },
+        session: { type: 'string', description: '会话 id 前缀、工作目录片段或 pid' },
       },
       required: ['session'],
     },
@@ -516,16 +523,16 @@ export const TOOL_DEFS = {
       const found = resolveSession(input.session);
       if (found.error) return { error: found.error, candidates: (found.sessions ?? []).map(sessionLabel) };
       const s = found.session;
-      const sum = summarizeSession(s.sessionId);
-      if (sum.error) return { error: sum.error, session: { id: s.sessionId.slice(0, 8), cwd: s.cwd } };
+      const sum = summarizeSession(s);
+      if (sum.error) return { error: sum.error, session: { id: s.sessionId.slice(0, 8), kind: s.kind, cwd: s.cwd } };
       const clipText = (t, n = 700) => (t && t.length > n ? `${t.slice(0, n)}…` : t || '');
       return {
-        session: { id: s.sessionId.slice(0, 8), fullId: s.sessionId, cwd: s.cwd, pid: s.pid, ageMin: s.ageMin },
+        session: { id: s.sessionId.slice(0, 8), fullId: s.sessionId, kind: s.kind, cwd: s.cwd, pid: s.pid, ageMin: s.ageMin },
         lastActivity: sum.lastEventLabel,
         lastUser: clipText(sum.lastUserText),
         lastAssistant: clipText(sum.lastAssistantText),
         runningJob: sum.runningJob,
-        recentTools: sum.recentTools.map((t) => `${t.name} ${t.args}`.trim()),
+        recentTools: (sum.recentTools ?? []).map((t) => `${t.name} ${t.args}`.trim()),
         scannedEvents: sum.eventCount,
       };
     },
@@ -535,13 +542,13 @@ export const TOOL_DEFS = {
     name: 'agent_send',
     mutating: true,
     description:
-      '给某个正在运行的 dsh agent 会话发送新的指示（写入它的输入框并回车提交）。属于写操作：系统会生成待确认单，需用户 /approve 后才会实际注入。',
+      '给某个正在运行的本地 agent 会话（grok / dsh / claude / codex）发送新的指示。属于写操作：系统会生成待确认单，需用户 /approve 后才会实际发送。',
     input_schema: {
       type: 'object',
       properties: {
-        session: { type: 'string', description: '会话 id 前缀，或工作目录片段' },
+        session: { type: 'string', description: '会话 id 前缀、工作目录片段或 pid' },
         instruction: { type: 'string', description: '要发送的指示正文' },
-        submit: { type: 'boolean', description: '是否立刻回车提交，默认 true' },
+        submit: { type: 'boolean', description: '是否立刻回车提交（仅 dsh），默认 true' },
       },
       required: ['session', 'instruction'],
     },
@@ -554,22 +561,21 @@ export const TOOL_DEFS = {
           session: s.sessionId,
           instruction: input.instruction,
           submit: input.submit,
-          _target: { cwd: s.cwd, label: sessionLabel(s) },
+          _target: { cwd: s.cwd, kind: s.kind, label: sessionLabel(s) },
         },
       };
     },
     async run(input) {
       const found = input._target
-        ? { session: listSessions().find((s) => s.sessionId === input.session) }
+        ? { session: listAllSessions().find((s) => s.sessionId === input.session) }
         : resolveSession(input.session);
       if (found.error) return { error: found.error, candidates: (found.sessions ?? []).map(sessionLabel) };
       const s = found.session;
       if (!s) return { ok: false, error: '审批中的目标会话已经结束，请重新发起' };
-      const res = await injectPrompt(s.sessionId, input.instruction, { submit: input.submit !== false });
-      log.info(`注入指示 → ${s.sessionId.slice(0, 8)} (${s.cwd}): ${input.instruction.slice(0, 120)}`);
-      // Auto-watch: if we just handed it work, report back the moment it lands.
+      const res = await sendToSession(s, input.instruction, { submit: input.submit !== false });
+      log.info(`下发指示 → [${s.kind}] ${s.sessionId.slice(0, 8)} (${s.cwd}): ${input.instruction.slice(0, 120)}`);
       let watching = false;
-      if (res.ok) {
+      if (res.ok && (s.kind || 'dsh') === 'dsh') {
         try {
           addWatch(s);
           watching = true;
@@ -577,7 +583,7 @@ export const TOOL_DEFS = {
           log.warn('自动监听会话失败:', err?.message ?? err);
         }
       }
-      return { ...res, watching, session: { id: s.sessionId.slice(0, 8), cwd: s.cwd } };
+      return { ...res, watching, session: { id: s.sessionId.slice(0, 8), kind: s.kind, cwd: s.cwd } };
     },
   },
 
@@ -586,11 +592,14 @@ export const TOOL_DEFS = {
     name: 'spawn_agent',
     mutating: true,
     description:
-      '在 herdr 里新开一个 agent（独立 tab 或分屏），让它单独跑一项任务，不占用当前会话。任务必须自包含——新 agent 看不到你和用户的对话。派出去后立刻就能回答用户，跑完会有通知。',
+      '在 herdr 或本机 macOS 终端窗口启动独立 agent。任务必须自包含。herdr 跟踪任务完成，终端模式只跟踪窗口会话退出。',
     input_schema: {
       type: 'object',
       properties: {
         task: { type: 'string', description: '自包含的任务描述' },
+        agent: { type: 'string', enum: ['grok', 'claude', 'codex', 'dsh'] },
+        model: { type: 'string', description: '交互 CLI 的模型名' },
+        mode: { type: 'string', enum: ['auto', 'herdr', 'terminal'] },
         cwd: { type: 'string', description: '工作目录；默认用 AGENT_WORKSPACE，不要留空' },
         name: { type: 'string', description: 'agent 名字（小写字母开头，可含数字/-/_），默认 spawn-时分秒' },
         artifact: { type: 'string', description: '可选：约定产物文件的绝对路径（如报告 md），完成通知里会带上' },
@@ -605,13 +614,21 @@ export const TOOL_DEFS = {
       const cwd = input.cwd ? String(input.cwd) : config.workspace;
       // --json is unconditional: without it the script prints human text and
       // the caller loses the pane id it needs to follow up.
-      const args = [script, String(input.task), '--json', '--cwd', cwd];
+      const agent = input.agent || config.spawn.agent;
+      if (!['grok', 'claude', 'codex', 'dsh'].includes(agent)) return { ok: false, error: `不支持的交互 agent：${agent}` };
+      const args = [script, '--json', '--cwd', cwd, '--mode', input.mode || config.spawn.mode, '--agent', agent];
+      const bin = config.cliAgents[agent]?.bin;
+      if (bin) args.push('--bin', bin);
+      if (input.model) args.push('--model', input.model);
+      if (config.spawn.terminalApp) args.push('--terminal-app', config.spawn.terminalApp);
+      if (config.spawn.cmd) args.push('--cmd', config.spawn.cmd);
       if (input.name) args.push('--name', input.name);
       if (input.split) args.push('--split');
+      args.push('--', String(input.task));
 
       const home = process.env.HOME ?? os.homedir();
       const env = { ...process.env, PATH: `${home}/.local/bin:${process.env.PATH ?? ''}` };
-      const res = await execFileAsync(process.execPath, args, { env, timeout: 300_000 });
+      const res = await (ctx.execSpawnScript ?? execFileAsync)(process.execPath, args, { env, timeout: 300_000 });
 
       const stdout = res.stdout.trim();
       if (res.error) return { ok: false, error: `启动失败：${res.error.message}` };
@@ -627,15 +644,16 @@ export const TOOL_DEFS = {
       }
       if (!parsed?.ok) return parsed ?? { ok: false, error: '启动脚本没有返回 ok' };
 
-      const task = tasks.create({
-        name: parsed.name,
-        paneId: parsed.paneId,
-        tabId: parsed.tabId ?? null,
-        cwd: parsed.cwd || cwd,
-        task: String(input.task),
-        artifact: input.artifact ? String(input.artifact) : null,
-        chatId: ctx.chatId ?? null,
-      });
+      let task;
+      try {
+        task = (ctx.tasks ?? tasks).create({
+          name: parsed.name, paneId: parsed.paneId, tabId: parsed.tabId ?? null, cwd: parsed.cwd || cwd,
+          task: String(input.task), artifact: input.artifact ? String(input.artifact) : null, chatId: ctx.chatId ?? null,
+        });
+      } catch (e) {
+        log.error(`已启动 ${parsed.paneId}，但无法登记后台任务：${e.message}`);
+        return { ...parsed, watching: false, warning: '未能登记任务，无法跟踪状态' };
+      }
       log.info(`spawn_agent → ${parsed.paneId} (${parsed.cwd || cwd}) 任务 #${task.id}`);
       return { ...parsed, cwd: parsed.cwd || cwd, taskId: task.id, watching: true };
     },

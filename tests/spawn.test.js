@@ -1,7 +1,89 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { sanitizeName, flattenTask } from '../scripts/spawn-agent.mjs';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { sanitizeName, flattenTask, resolveSpawnMode, buildInteractiveAgentCmd, buildTerminalLauncherScript,
+  launchTerminal, shellQuote } from '../scripts/spawn-agent.mjs';
 import { parseSpawnArgs } from '../src/spawn-command.js';
+import { runTool } from '../src/tools.js';
+import { config } from '../src/config.js';
+
+test('[REQ-033] spawn tool forwards launcher flags before literal task and registers only after successful open', async () => {
+  const task = '--cmd', rows = [];
+  const opts = { agent: 'claude', mode: 'terminal', model: 'some model', task, cwd: '/tmp/fake' };
+  const launched = { ok: true, mode: 'terminal', paneId: 'terminal:1-name', agent: 'claude', name: 'name', cwd: opts.cwd };
+  let success = false;
+  const ctx = { bypassApproval: ['spawn_agent'], chatId: 'chat', tasks: { create: (r) => { rows.push(r); return { id: 7 }; } },
+    execSpawnScript: async (bin, [script, ...args]) => {
+      assert.equal(bin, process.execPath); assert.ok(script.endsWith('/scripts/spawn-agent.mjs'));
+      for (const [flag, expected] of [['--agent', 'claude'], ['--bin', config.cliAgents.claude.bin], ['--model', 'some model'],
+        ['--mode', 'terminal'], ['--terminal-app', config.spawn.terminalApp], ['--cwd', opts.cwd]]) {
+        assert.equal(args[args.indexOf(flag) + 1], expected);
+      }
+      assert.deepEqual(args.slice(-2), ['--', '--cmd']);
+      return success ? { status: 0, stdout: JSON.stringify(launched) } : { status: 1, stderr: 'open failed', stdout: '' };
+    } };
+  assert.equal((await runTool('spawn_agent', opts, ctx)).ok, false);
+  assert.equal(rows.length, 0);
+  success = true;
+  const res = await runTool('spawn_agent', opts, ctx);
+  assert.equal(res.taskId, 7); assert.equal(res.mode, 'terminal');
+  assert.equal(rows[0].paneId, launched.paneId); assert.equal(rows[0].task, task);
+});
+
+test('[REQ-033] /new long flags preserve -m in task; auto/herdr/terminal resolution', () => {
+  assert.deepEqual(parseSpawnArgs('--agent claude --model opus git commit -m fix'), {
+    task: 'git commit -m fix', cwd: '', split: false, name: '', agent: 'claude', model: 'opus',
+  });
+  assert.equal(resolveSpawnMode({ platform: 'darwin', hasHerdr: true }), 'herdr');
+  assert.equal(resolveSpawnMode({ platform: 'darwin', hasHerdr: false }), 'terminal');
+  assert.equal(resolveSpawnMode({ mode: 'herdr', platform: 'linux' }), 'herdr');
+  assert.throws(() => resolveSpawnMode({ platform: 'linux', hasHerdr: false }), /herdr/);
+  assert.throws(() => resolveSpawnMode({ mode: 'terminal', platform: 'linux' }), /macOS/);
+});
+
+test('[REQ-033] shell quoting and launcher preserve literal prompt, cwd, exit status and traps', (t) => {
+  assert.equal(shellQuote("'; rm -rf ~; '"), "''\\''; rm -rf ~; '\\'''");
+  const task = "-dash ' $(printf UNQUOTED) `printf UNQUOTED`\nsecond line";
+  for (const agent of ['grok', 'claude', 'codex']) {
+    const cmd = buildInteractiveAgentCmd({ agent, task, bin: 'printf', model: "m'1" });
+    assert.match(cmd, / -- '/);
+    assert.ok(cmd.endsWith(shellQuote(task)));
+  }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "deputy 'spawn-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const pidFile = path.join(dir, 'test.pid'), doneFile = path.join(dir, 'test.done.json');
+  const command = buildInteractiveAgentCmd({ cmd: "printf '%s'", task });
+  const script = buildTerminalLauncherScript({ cwd: dir, agentCmd: `${command}; (exit 23)`, pidFile, doneFile });
+  assert.match(script, /^#!\/bin\/zsh/);
+  assert.match(script, /DONE_WRITTEN=1/);
+  assert.match(script, /trap 'finish' EXIT/);
+  for (const [sig, rc] of [['HUP', 129], ['INT', 130], ['TERM', 143]]) {
+    assert.ok(script.includes(`trap 'RC=${rc}; exit ${rc}' ${sig}`));
+  }
+  const res = spawnSync('/bin/sh', [], { input: script, encoding: 'utf8' });
+  assert.equal(res.status, 23);
+  assert.equal(res.stdout, task);
+  assert.equal(fs.existsSync(pidFile), false);
+  assert.equal(JSON.parse(fs.readFileSync(doneFile)).exitCode, 23);
+});
+
+test('[REQ-033] terminal launch uses open argv; failed open does not leave a launcher or report success', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'deputy-window-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const opts = { dir, cwd: dir, agent: 'codex', task: '-example', name: 'good', model: 'm', terminalApp: 'Terminal' };
+  const result = launchTerminal({ ...opts, openImpl: (bin, argv) => {
+    assert.equal(bin, 'open'); assert.deepEqual(argv.slice(0, 2), ['-a', 'Terminal']);
+    assert.ok(fs.statSync(argv[2]).mode & 0o100);
+    return { status: 0 };
+  } });
+  assert.match(result.paneId, /^terminal:[a-zA-Z0-9_-]+$/);
+  assert.equal(result.mode, 'terminal');
+  assert.throws(() => launchTerminal({ ...opts, name: 'bad', openImpl: () => ({ status: 1, stderr: 'not found' }) }), /not found/);
+  assert.deepEqual(fs.readdirSync(dir), [path.basename(result.scriptPath)]);
+});
 
 /* ------------------------------ REQ-014 ------------------------------ */
 

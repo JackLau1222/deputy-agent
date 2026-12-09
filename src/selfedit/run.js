@@ -255,20 +255,22 @@ export function confirmSelfEdit(id) {
   });
 
   const script = path.join(REPO, 'scripts', 'apply-update.mjs');
-  const unit = `deputy-update-${id}-${Date.now()}`;
-  const viaSystemd = spawnSync(
-    'systemd-run',
-    ['--user', '--collect', `--unit=${unit}`, '--working-directory', REPO, process.execPath, script, String(id)],
-    { encoding: 'utf8', timeout: 10_000 },
-  );
+  if (process.platform !== 'darwin') {
+    const unit = `deputy-update-${id}-${Date.now()}`;
+    const viaSystemd = spawnSync(
+      'systemd-run',
+      ['--user', '--collect', `--unit=${unit}`, '--working-directory', REPO, process.execPath, script, String(id)],
+      { encoding: 'utf8', timeout: 10_000 },
+    );
 
-  if (viaSystemd.status === 0) {
-    log.info(`自改 #${id}：updater 已由 systemd-run 拉起（${unit}）`);
-    return { ok: true, id, unit };
+    if (viaSystemd.status === 0) {
+      log.info(`自改 #${id}：updater 已由 systemd-run 拉起（${unit}）`);
+      return { ok: true, id, unit };
+    }
+
+    // Fallback: detach ourselves so the updater survives the restart.
+    log.warn(`systemd-run 失败（${viaSystemd.stderr?.trim().slice(0, 120)}），改用 detached 进程`);
   }
-
-  // Fallback: detach ourselves so the updater survives the restart.
-  log.warn(`systemd-run 失败（${viaSystemd.stderr?.trim().slice(0, 120)}），改用 detached 进程`);
   const child = spawn(process.execPath, [script, String(id)], {
     cwd: REPO,
     detached: true,

@@ -13,6 +13,7 @@ import {
 import { store } from './store.js';
 import { enqueue } from './queue.js';
 import { runAgent } from './agent-loop.js';
+import { chatSettings, defaultModelFor, runCliAgent } from './cli-agents.js';
 import { startScheduler, stopScheduler } from './scheduler.js';
 import { buildDailyJiraReport } from './daily-report.js';
 import { createDailyReportJob } from './daily-job.js';
@@ -99,7 +100,8 @@ function extractText(msgType, content) {
  * Reply pipeline (with optional live-progress Feishu card)
  * ------------------------------------------------------------------ */
 async function respond(msg, text) {
-  const runId = store.startRun({ chatId: msg.chatId, agent: 'proxy', task: text });
+  const { backend, model } = chatSettings(store, msg.chatId);
+  const runId = store.startRun({ chatId: msg.chatId, agent: backend === 'llm' ? 'proxy' : backend, task: text });
   const started = Date.now();
 
   const progress = config.feishuUi.cardsEnabled ? createProgressCardController({ chatId: msg.chatId }) : null;
@@ -112,21 +114,36 @@ async function respond(msg, text) {
     : null;
 
   try {
-    const history = store.history(msg.chatId);
-    const result = await runAgent({
-      agentName: 'proxy',
-      task: text,
-      ctx: {
-        chatId: msg.chatId,
-        openId: msg.openId,
-        mcp,
-        sendText,
-        workspace: config.workspace,
-        depth: 0,
-      },
-      history,
-      onProgress,
-    });
+    let result;
+    if (backend !== 'llm') {
+      progress?.push(`正在调用本地 \`${backend}\` CLI 处理…`);
+      const sessionKey = `${backend}:session:${msg.chatId}`;
+      const sessionId = store.getJson(sessionKey) || undefined;
+      try {
+        result = await runCliAgent({ backend, prompt: text, cwd: config.workspace, sessionId, model });
+      } catch (err) {
+        throw new Error(`${err.message}（可用 /agent 切换后端或 /model reset 恢复默认模型）`, { cause: err });
+      }
+      if (result.sessionId) store.setJson(sessionKey, result.sessionId);
+    } else {
+      if (!config.llm.apiKey) throw new Error('缺少 CVIAUTO_API_KEY，无法调用模型网关。可用 /agent grok 切换本机 CLI。');
+      const history = store.history(msg.chatId);
+      result = await runAgent({
+        agentName: 'proxy',
+        task: text,
+        ctx: {
+          chatId: msg.chatId,
+          openId: msg.openId,
+          mcp,
+          sendText,
+          workspace: config.workspace,
+          depth: 0,
+          ...(model ? { model } : {}),
+        },
+        history,
+        onProgress,
+      });
+    }
 
     const cardMessageId = await progress?.finalize();
 
@@ -245,7 +262,7 @@ function runRetentionPrune() {
 
 async function main() {
   assertConfig();
-  log.info(`启动 deputy-agent，模型 ${config.llm.model} @ ${config.llm.baseUrl}`);
+  log.info(`启动 deputy-agent，默认后端 ${config.backend}，模型 ${defaultModelFor(config.backend) || 'CLI 默认模型'} @ ${config.workspace}`);
   if (!config.security.allowedOpenIds.length) {
     log.warn('ALLOWED_OPEN_IDS 未配置：当前会接受任意私聊用户。建议补上白名单。');
   }

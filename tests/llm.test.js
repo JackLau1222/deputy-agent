@@ -1,6 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildRequestBody, createMessage, parseRetryAfterMs } from '../src/llm.js';
+import { config } from '../src/config.js';
+
+test('[REQ-032] request body uses chat model when present, otherwise the configured model', async () => {
+  for (const model of ['chat-specific', '', undefined]) {
+    await createMessage({ model, messages: [], maxAttempts: 1, fetchImpl: async (_, { body }) => {
+      assert.equal(JSON.parse(body).model, model || config.llm.model);
+      return Response.json({});
+    } });
+  }
+});
 
 /* ------------------------------ REQ-023 ------------------------------ */
 

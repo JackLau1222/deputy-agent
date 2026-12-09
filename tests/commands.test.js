@@ -11,7 +11,7 @@ import { createCommandRouter } from '../src/commands.js';
 import { config } from '../src/config.js';
 import { runTool } from '../src/tools.js';
 
-function harness({ toolResult, isAdmin = () => false } = {}) {
+function harness({ toolResult, isAdmin = () => false, ...deps } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'deputy-cmd-'));
   const store = createStore(path.join(dir, 'cmd.db'));
   const tasks = createTaskRegistry(store);
@@ -41,6 +41,10 @@ function harness({ toolResult, isAdmin = () => false } = {}) {
     }),
     getWsHealthy: () => true,
     isAdmin,
+    listModels: async () => ['fake-model'],
+    detectBackends: () => ({ grok: true }),
+    getSessions: () => [],
+    ...deps,
   });
 
   return {
@@ -59,6 +63,132 @@ function harness({ toolResult, isAdmin = () => false } = {}) {
 }
 
 /* ------------------------------ REQ-027 ------------------------------ */
+
+const dm = { chatId: 'oc_chat', openId: 'ou_user', chatType: 'p2p' };
+
+test('[REQ-031] backend discovery, p2p/admin gate, config requirements and CLI session reset', async (t) => {
+  const h = harness({ isAdmin: (m) => m.openId === 'admin' });
+  t.after(h.cleanup);
+  const admins = config.security.adminOpenIds, key = config.llm.apiKey, custom = config.cliAgents.custom.bin;
+  config.security.adminOpenIds = ['admin']; config.llm.apiKey = ''; config.cliAgents.custom.bin = '';
+  t.after(() => { config.security.adminOpenIds = admins; config.llm.apiKey = key; config.cliAgents.custom.bin = custom; });
+  const dispatch = async (command, msg = dm) => {
+    assert.equal(await h.router.dispatch(msg, command), true);
+    return h.sent.at(-1).text;
+  };
+  assert.match(await dispatch('/backend'), /grok：可用[\s\S]+不经过.*审批/);
+  assert.match(await dispatch('/agent codex'), /⛔/);
+  assert.equal(h.store.getJson(`chat:backend:${dm.chatId}`), null);
+  const admin = { ...dm, openId: 'admin' };
+  assert.match(await dispatch('/agent llm', admin), /CVIAUTO_API_KEY/);
+  assert.match(await dispatch('/agent custom', admin), /AGENT_CUSTOM_BIN/);
+  assert.match(await dispatch('/agent typo', admin), /不支持/);
+  assert.match(await dispatch('/agent claude', admin), /已切换后端：claude/);
+  config.security.adminOpenIds = [];
+  assert.match(await dispatch('/agent grok', { ...dm, chatType: 'group' }), /⛔/);
+  assert.match(await dispatch('切换代理 grok'), /已切换后端：grok[\s\S]+ALLOWED_OPEN_IDS/);
+  for (const b of ['grok','codex','claude','custom']) h.store.setJson(`${b}:session:${dm.chatId}`, b);
+  await dispatch('/reset');
+  for (const b of ['grok','codex','claude','custom']) assert.equal(h.store.getJson(`${b}:session:${dm.chatId}`), null);
+});
+
+test('[REQ-032] /model lists, validates, isolates overrides by chat/backend and preserves CLI sessions', async (t) => {
+  const h = harness();
+  t.after(h.cleanup);
+  const choices = config.models.choices;
+  config.models.choices = [];
+  t.after(() => { config.models.choices = choices; });
+  const backend = `chat:backend:${dm.chatId}`;
+  h.store.setJson(backend, 'grok');
+  const dispatch = async (text, msg = dm) => { await h.router.dispatch(msg, text); return h.sent.at(-1).text; };
+  assert.match(await dispatch('/models'), /grok[\s\S]+默认[\s\S]+fake-model[\s\S]+\/model reset/);
+  h.store.setJson(`grok:session:${dm.chatId}`, 'g1');
+  config.models.choices = ['g-new', 'l-new'];
+  assert.match(await dispatch('/model bad'), /不支持.*g-new/);
+  await dispatch('模型 g-new');
+  assert.match(await dispatch('/model'), /g-new（会话覆盖）/);
+  assert.equal(h.store.getJson(`grok:session:${dm.chatId}`), 'g1');
+  assert.doesNotMatch(await dispatch('/model', { ...dm, chatId: 'other' }), /会话覆盖/);
+  h.store.setJson(backend, 'llm');
+  assert.doesNotMatch(await dispatch('/model'), /会话覆盖/);
+  await dispatch('/model l-new');
+  assert.match(await dispatch('/health'), /llm.*l-new.*全局默认/);
+  await dispatch('/model default');
+  assert.equal(h.store.getJson(`chat:model:llm:${dm.chatId}`), null);
+  h.store.setJson(backend, 'grok');
+  assert.match(await dispatch('/model'), /g-new（会话覆盖）/);
+  await dispatch('/model reset');
+  assert.equal(h.store.getJson(`chat:model:grok:${dm.chatId}`), null);
+});
+
+test('[REQ-033] /new terminal wording and model precedence; /agents includes tracked window', async (t) => {
+  const h = harness({ toolResult: { ok: true, mode: 'terminal', agent: 'codex', name: 'task', cwd: '/tmp', taskId: 99 } });
+  t.after(h.cleanup);
+  h.store.setJson(`chat:backend:${dm.chatId}`, 'llm');
+  h.store.setJson(`chat:model:llm:${dm.chatId}`, 'gateway-only');
+  await h.router.dispatch(dm, '/new --agent codex 任务');
+  assert.equal(h.toolCalls.at(-1).input.agent, 'codex');
+  assert.equal(h.toolCalls.at(-1).input.model, undefined);
+  assert.match(h.sent.at(-1).text, /新终端窗口启动 codex[\s\S]+任务 #99/);
+  assert.doesNotMatch(h.sent.at(-1).text, /结论/);
+  h.store.setJson(`chat:backend:${dm.chatId}`, 'codex');
+  h.store.setJson(`chat:model:codex:${dm.chatId}`, 'codex-only');
+  await h.router.dispatch(dm, '/new 任务');
+  assert.equal(h.toolCalls.at(-1).input.model, 'codex-only');
+  await h.router.dispatch(dm, '/new --agent claude --model chosen 任务');
+  assert.equal(h.toolCalls.at(-1).input.model, 'chosen');
+  h.tasks.create({ paneId: 'terminal:task', name: 'window', task: '任务', cwd: '/tmp', chatId: dm.chatId });
+  await h.router.dispatch(dm, '/agents');
+  assert.match(h.sent.at(-1).text, /window.*terminal:task/);
+});
+
+/* ------------------------------ REQ-035 ------------------------------ */
+
+test('[REQ-035] /agents /status /send 支持发现、查看并指挥任意本地 grok/codex 会话', async (t) => {
+  const grokSession = {
+    sessionId: '2db2d573-84bb-4092-8671-b1b9957bfa8f',
+    kind: 'grok',
+    pid: 84582,
+    cwd: '/work/ffmpeg-webrtc',
+    ageMin: 12,
+  };
+  const sentInstructions = [];
+  const h = harness({
+    getSessions: () => [grokSession],
+    summarizeSessionFn: () => ({
+      kind: 'grok',
+      lastEventLabel: '12-09 23:00',
+      turnCount: 2,
+      lastUserText: 'check stun attributes',
+      lastAssistantText: 'PRIORITY and ICE-CONTROLLING verified.',
+      recentTools: [],
+    }),
+    sendToSessionFn: async (s, instruction) => {
+      sentInstructions.push({ id: s.sessionId, instruction });
+      return { ok: true, mode: 'resume', reply: 'Done running check.' };
+    },
+  });
+  t.after(h.cleanup);
+
+  await h.router.dispatch(dm, '/agents');
+  assert.match(h.sent.at(-1).text, /\[grok\] 2db2d573.*ffmpeg-webrtc/);
+
+  await h.router.dispatch(dm, '/status ffmpeg-webrtc');
+  assert.match(h.sent.at(-1).text, /check stun attributes/);
+  assert.match(h.sent.at(-1).text, /PRIORITY and ICE-CONTROLLING verified/);
+
+  const savedAdmins = config.security.adminOpenIds;
+  t.after(() => { config.security.adminOpenIds = savedAdmins; });
+  config.security.adminOpenIds = [];
+
+  await h.router.dispatch({ chatId: 'oc_grp', openId: 'ou_1', chatType: 'group' }, '/send 2db2 run');
+  assert.match(h.sent.at(-1).text, /仅允许在私聊/);
+
+  await h.router.dispatch(dm, '/send 2db2 run check');
+  assert.equal(sentInstructions.length, 1);
+  assert.equal(sentInstructions[0].instruction, 'run check');
+  assert.match(h.sent.at(-1).text, /Done running check/);
+});
 
 test('[REQ-027] /remind /reminders /unremind 完整闭环', async () => {
   const h = harness();

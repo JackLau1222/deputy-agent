@@ -76,11 +76,59 @@ loadEnvChain();
 const DATA_DIR = path.join(ROOT, 'state');
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
+export const CLI_BACKENDS = Object.freeze(['grok', 'claude', 'codex', 'custom']);
+export const ALL_BACKENDS = Object.freeze(['llm', ...CLI_BACKENDS]);
+
+function defaultCodexBin() {
+  const bin = path.join(path.dirname(process.execPath), 'codex');
+  return fs.existsSync(bin) ? bin : 'codex';
+}
+
+const cliAgents = {
+  grok: {
+    bin: process.env.GROK_BIN || path.join(HOME, '.local/bin/grok'),
+    model: process.env.GROK_MODEL || '',
+    permissionMode: process.env.GROK_PERMISSION_MODE || 'auto',
+    maxTurns: nonNegativeNumber(process.env.GROK_MAX_TURNS, 0),
+    timeoutMs: Number(process.env.GROK_TIMEOUT_MS || 300_000),
+  },
+  claude: {
+    bin: process.env.CLAUDE_BIN || path.join(HOME, '.local/bin/claude'),
+    model: process.env.CLAUDE_MODEL || '',
+    permissionMode: process.env.CLAUDE_PERMISSION_MODE || 'acceptEdits',
+    maxTurns: nonNegativeNumber(process.env.CLAUDE_MAX_TURNS, 0),
+    timeoutMs: Number(process.env.CLAUDE_TIMEOUT_MS || 300_000),
+  },
+  codex: {
+    bin: process.env.CODEX_BIN || defaultCodexBin(),
+    model: process.env.CODEX_MODEL || '',
+    sandbox: process.env.CODEX_SANDBOX || 'workspace-write',
+    timeoutMs: Number(process.env.CODEX_TIMEOUT_MS || 300_000),
+  },
+  custom: {
+    bin: process.env.AGENT_CUSTOM_BIN || '',
+    argsJson: process.env.AGENT_CUSTOM_ARGS_JSON || '["{prompt}"]',
+    model: process.env.AGENT_CUSTOM_MODEL || '',
+    timeoutMs: Number(process.env.AGENT_CUSTOM_TIMEOUT_MS || 300_000),
+  },
+};
+
 export const config = {
   root: ROOT,
   dataDir: DATA_DIR,
   /** Default cwd for bash/read/write tools. */
   workspace: process.env.AGENT_WORKSPACE || path.join(HOME, 'Workspace'),
+
+  backend: (process.env.AGENT_BACKEND || 'llm').toLowerCase(),
+  cliAgents,
+  grok: cliAgents.grok,
+  models: { choices: csv(process.env.MODEL_CHOICES) },
+  spawn: {
+    mode: (process.env.SPAWN_MODE || 'auto').toLowerCase(),
+    agent: (process.env.SPAWN_AGENT || 'grok').toLowerCase(),
+    terminalApp: process.env.SPAWN_TERMINAL_APP || 'Terminal',
+    cmd: process.env.SPAWN_CMD || '',
+  },
 
   feishu: {
     appId: process.env.LARK_APP_ID,
@@ -179,11 +227,15 @@ export const config = {
   },
 };
 
-export function assertConfig() {
+export function assertConfig(cfg = config) {
+  if (!ALL_BACKENDS.includes(cfg.backend)) {
+    throw new Error(`不支持的 AGENT_BACKEND: ${cfg.backend}（可选 ${ALL_BACKENDS.join('、')}）`);
+  }
   const missing = [];
-  if (!config.feishu.appId) missing.push('LARK_APP_ID');
-  if (!config.feishu.appSecret) missing.push('LARK_APP_SECRET');
-  if (!config.llm.apiKey) missing.push('CVIAUTO_API_KEY');
+  if (!cfg.feishu?.appId) missing.push('LARK_APP_ID');
+  if (!cfg.feishu?.appSecret) missing.push('LARK_APP_SECRET');
+  if (cfg.backend === 'llm' && !cfg.llm?.apiKey) missing.push('CVIAUTO_API_KEY');
+  if (cfg.backend === 'custom' && !cfg.cliAgents?.custom?.bin) missing.push('AGENT_CUSTOM_BIN');
   if (missing.length) {
     throw new Error(`缺少必需配置: ${missing.join(', ')}（可在 .env 或 ~/.config/deputy-agent/deputy-agent.env 中设置）`);
   }

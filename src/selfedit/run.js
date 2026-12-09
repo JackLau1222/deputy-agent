@@ -1,21 +1,42 @@
 import { spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 import { config } from '../config.js';
 import { log } from '../log.js';
 import { store } from '../store.js';
 import { runAgent } from '../agent-loop.js';
+import { runGrouped } from '../proc.js';
 import { checkPolicy } from './policy.js';
 
 const REPO = config.root;
 
-function git(args, { timeout = 60_000 } = {}) {
-  const res = spawnSync('git', args, { cwd: REPO, encoding: 'utf8', timeout });
+function git(args, { repo = REPO, timeout = 60_000 } = {}) {
+  const res = spawnSync('git', args, { cwd: repo, encoding: 'utf8', timeout, maxBuffer: 64 * 1024 * 1024 });
   return {
     ok: res.status === 0,
     code: res.status ?? -1,
     out: (res.stdout ?? '').trim(),
-    err: (res.stderr ?? '').trim(),
+    raw: res.stdout ?? '',
+    err: res.error?.message ?? (res.stderr ?? '').trim(),
   };
+}
+
+function requireGit(args, opts) {
+  const result = git(args, opts);
+  if (!result.ok) throw new Error(`git ${args[0]} 失败：${result.err || result.code}`);
+  return result.raw;
+}
+
+function stageAllowedPaths() {
+  const allowed = config.selfedit.allowPaths;
+  if (!allowed.length) return;
+  const tracked = requireGit(['ls-files', '-z', '--', ...allowed]).split('\0').filter(Boolean);
+  const paths = allowed.filter((p) => {
+    const prefix = p.replace(/\/+$/, '');
+    return fs.existsSync(path.join(REPO, p)) ||
+      tracked.some((file) => file === prefix || file.startsWith(`${prefix}/`));
+  });
+  if (paths.length) requireGit(['add', '-A', '--', ...paths]);
 }
 
 export function headCommit() {
@@ -24,8 +45,7 @@ export function headCommit() {
 }
 
 function workingTreeDirty() {
-  const r = git(['status', '--porcelain']);
-  return r.out.length > 0;
+  return requireGit(['status', '--porcelain']).length > 0;
 }
 
 function parsePorcelain(out) {
@@ -39,28 +59,50 @@ function parsePorcelain(out) {
     });
 }
 
-/** Undo everything the edit did, keeping the patch for later inspection. */
-function restoreWorkingTree(savedPatch) {
-  git(['reset', '-q']);
-  git(['checkout', '--', '.']);
-  git(['clean', '-fd', ...config.selfedit.allowPaths]);
+/** Restore tracked files, remove allowed scratch files, and preserve other additions. */
+export function restoreWorkingTree(options = {}) {
+  const {
+    repo = REPO, id = 'unknown', savedPatch = null,
+    allowPaths = config.selfedit.allowPaths, dataDir = config.dataDir,
+  } = typeof options === 'string' ? { savedPatch: options } : (options ?? {});
+
+  requireGit(['reset', '-q'], { repo });
+  requireGit(['checkout', '--', '.'], { repo });
+  if (allowPaths.length) requireGit(['clean', '-fd', '--', ...allowPaths], { repo });
+  const quarantine = path.resolve(dataDir, 'selfedit', `${id}-untracked`);
+  const patchPath = savedPatch ? path.resolve(repo, savedPatch) : null;
+  const quarantined = [];
+  for (const relPath of requireGit(['ls-files', '--others', '--exclude-standard', '-z'], { repo }).split('\0').filter(Boolean)) {
+    const source = path.resolve(repo, relPath);
+    if (source === patchPath || source === quarantine || source.startsWith(`${quarantine}${path.sep}`)) continue;
+    const destination = path.join(quarantine, relPath);
+    fs.mkdirSync(path.dirname(destination), { recursive: true });
+    let target = destination;
+    for (let suffix = 1; fs.lstatSync(target, { throwIfNoEntry: false }); suffix++) {
+      target = `${destination}.${suffix}`;
+    }
+    try {
+      fs.renameSync(source, target);
+    } catch (err) {
+      if (err.code !== 'EXDEV') throw err;
+      fs.cpSync(source, target, { recursive: true, verbatimSymlinks: true, errorOnExist: true, force: false });
+      fs.rmSync(source, { recursive: true });
+    }
+    quarantined.push(relPath);
+  }
   log.warn(`已还原工作区${savedPatch ? `（补丁：${savedPatch}）` : ''}`);
+  return { quarantined };
 }
 
-function runVerify() {
+async function runVerifyAsync() {
   const started = Date.now();
-  const res = spawnSync('npm', ['run', 'verify'], {
-    cwd: REPO,
-    encoding: 'utf8',
-    timeout: config.selfedit.verifyTimeoutMs,
-  });
-  const combined = `${res.stdout ?? ''}\n${res.stderr ?? ''}`.trim();
-  const tail = combined.split('\n').slice(-40).join('\n');
+  const r = await runGrouped('npm', ['run', 'verify'], { cwd: REPO, timeoutMs: config.selfedit.verifyTimeoutMs });
+  const combined = [r.stdout, r.stderr, r.error?.message].filter(Boolean).join('\n').trim();
   return {
-    ok: res.status === 0 && !res.error,
-    timedOut: Boolean(res.error && res.error.code === 'ETIMEDOUT'),
+    ok: r.code === 0 && !r.timedOut && !r.error,
+    timedOut: r.timedOut,
     elapsedMs: Date.now() - started,
-    tail,
+    tail: combined.split('\n').slice(-40).join('\n'),
   };
 }
 
@@ -86,8 +128,6 @@ ${request}
  * Never restarts anything; that is the updater's job.
  */
 export async function startSelfEdit({ request, ctx }) {
-  const rules = config.selfedit;
-
   if (workingTreeDirty()) {
     return { ok: false, reason: '工作区不干净，先提交或还原再自改' };
   }
@@ -101,26 +141,43 @@ export async function startSelfEdit({ request, ctx }) {
   log.info(`自改 #${id} 开始（HEAD ${headBefore}）`);
 
   let summary = '';
+  function fail({ status, reason, verifyTail = reason, verifyOk = null, diffStat = null }) {
+    let quarantined = [];
+    try {
+      const savedPatch = savePatch(id);
+      ({ quarantined } = restoreWorkingTree({ id, savedPatch }));
+    } catch (err) {
+      reason += `；保存补丁或还原工作区失败：${err?.message ?? err}`;
+      log.error(`自改 #${id} 还原失败：`, err?.stack ?? err);
+    }
+    store.updateSelfedit(id, { status, verifyTail, verifyOk, diffStat });
+    return { ok: false, id, reason, verifyTail, summary, quarantined };
+  }
+
   try {
     const out = await runAgent({
       agentName: 'code',
       task: editPrompt(request),
-      ctx: { ...ctx, depth: 1 },
+      ctx: { ...ctx, depth: 1, workspace: REPO, bypassApproval: ['write_file', 'bash'] },
       history: [],
     });
     summary = out.text?.trim() ?? '';
   } catch (err) {
-    restoreWorkingTree(null);
-    store.updateSelfedit(id, { status: 'failed', verifyTail: String(err?.message ?? err) });
-    return { ok: false, id, reason: `改代码阶段失败：${err?.message ?? err}` };
+    return fail({ status: 'failed', reason: `改代码阶段失败：${err?.message ?? err}` });
   }
 
   // Stage only the allowed trees so the diff includes new files.
-  git(['add', '-A', '--', ...config.selfedit.allowPaths]);
-  const statusOut = git(['status', '--porcelain']).out;
+  let statusOut;
+  let numstat;
+  try {
+    stageAllowedPaths();
+    statusOut = requireGit(['status', '--porcelain']);
+    numstat = requireGit(['diff', '--cached', '--numstat']);
+  } catch (err) {
+    return fail({ status: 'failed', reason: `检查改动失败：${err?.message ?? err}` });
+  }
   const changedFiles = parsePorcelain(statusOut);
 
-  const numstat = git(['diff', '--cached', '--numstat']).out;
   let addedLines = 0;
   let removedLines = 0;
   for (const line of numstat.split('\n').filter(Boolean)) {
@@ -137,32 +194,24 @@ export async function startSelfEdit({ request, ctx }) {
   });
 
   if (!verdict.ok) {
-    const patch = savePatch(id);
-    restoreWorkingTree(patch);
-    store.updateSelfedit(id, { status: 'rejected', verifyTail: verdict.reason, diffStat: `${changedFiles.length} 文件` });
-    return { ok: false, id, reason: verdict.reason, summary };
+    return fail({ status: 'rejected', reason: verdict.reason, diffStat: `${changedFiles.length} 文件` });
   }
 
-  const verify = runVerify();
+  const verify = await runVerifyAsync();
   if (!verify.ok) {
-    const patch = savePatch(id);
-    restoreWorkingTree(patch);
-    store.updateSelfedit(id, {
+    return fail({
       status: 'verify_failed',
+      reason: `verify ${verify.timedOut ? '超时' : '未通过'}（${verify.elapsedMs}ms）`,
       verifyOk: 0,
       verifyTail: verify.tail,
       diffStat: `+${addedLines} −${removedLines} / ${changedFiles.length} 文件`,
     });
-    return { ok: false, id, reason: `verify 未通过（${verify.elapsedMs}ms）`, verifyTail: verify.tail, summary };
   }
 
   const message = `self-edit #${id}: ${request.split('\n')[0].slice(0, 60)}`;
   const commit = git(['commit', '-q', '-m', message]);
   if (!commit.ok) {
-    const patch = savePatch(id);
-    restoreWorkingTree(patch);
-    store.updateSelfedit(id, { status: 'failed', verifyTail: commit.err.slice(0, 800) });
-    return { ok: false, id, reason: `提交失败：${commit.err.slice(0, 300)}`, summary };
+    return fail({ status: 'failed', reason: `提交失败：${commit.err.slice(0, 300)}`, verifyTail: commit.err.slice(0, 800) });
   }
 
   const headAfter = headCommit();
@@ -182,16 +231,13 @@ export async function startSelfEdit({ request, ctx }) {
 }
 
 function savePatch(id) {
-  try {
-    const dir = path.join(config.dataDir, 'selfedit');
-    spawnSync('mkdir', ['-p', dir]);
-    const file = path.join(dir, `${id}-${Date.now()}.patch`);
-    const r = git(['diff', '--cached', '--binary']);
-    spawnSync('bash', ['-c', `cat > ${JSON.stringify(file)}`], { input: r.out });
-    return file;
-  } catch {
-    return null;
-  }
+  stageAllowedPaths();
+  const patch = requireGit(['diff', 'HEAD', '--binary']);
+  const dir = path.join(config.dataDir, 'selfedit');
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, `${id}-${Date.now()}.patch`);
+  fs.writeFileSync(file, patch, 'utf8');
+  return file;
 }
 
 /** Launch the detached updater that restarts the service and checks health. */

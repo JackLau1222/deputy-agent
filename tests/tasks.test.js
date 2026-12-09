@@ -22,11 +22,13 @@ function tempStore() {
   return createStore(path.join(dir, 'test.db'));
 }
 
+const HOME_WORKSPACE = path.join(os.homedir(), 'Workspace');
+
 const baseTask = {
   id: 3,
   name: 'weekly-report',
   pane_id: 'w5:pV',
-  cwd: '/home/jack/Workspace',
+  cwd: HOME_WORKSPACE,
   task: '统计上周所有会话',
   created_at: 1_000_000,
   baseline_seq: 4,

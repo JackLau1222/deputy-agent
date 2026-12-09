@@ -138,19 +138,25 @@ export function createOnceTaskRegistry(store, { graceMs = DEFAULT_GRACE_MS, logg
     return store.getOnceTask(String(id ?? '').trim());
   }
 
-  function pending(limit = 100) {
-    return store.onceTasksByStatus(ONCE_PENDING, limit);
+  function pending(limit = 100, { chatId = null, includeNull = false } = {}) {
+    return chatId == null
+      ? store.onceTasksByStatus(ONCE_PENDING, limit)
+      : store.onceTasksByStatusForChat(ONCE_PENDING, chatId, includeNull, limit);
   }
 
-  function all(limit = 200) {
-    return store.allOnceTasks(limit);
+  function all(limit = 200, { chatId = null, includeNull = false } = {}) {
+    return chatId == null
+      ? store.allOnceTasks(limit)
+      : store.allOnceTasksForChat(chatId, includeNull, limit);
   }
 
   /** Returns `{ ok, task }` or `{ ok:false, reason, task? }`. */
-  function cancel(id) {
+  function cancel(id, { chatId = null, includeNull = false } = {}) {
     const key = String(id ?? '').trim();
     const row = store.getOnceTask(key);
-    if (!row) return { ok: false, reason: 'not-found' };
+    if (!row || (chatId != null && row.chat_id !== chatId && !(includeNull && row.chat_id == null))) {
+      return { ok: false, reason: 'not-found' };
+    }
     if (row.status !== ONCE_PENDING) return { ok: false, reason: 'not-pending', task: row };
 
     const done = store.cancelOnceTask(key, '手动取消');

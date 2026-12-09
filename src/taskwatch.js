@@ -1,5 +1,5 @@
 import { log } from './log.js';
-import { listAgents, panePid } from './herdr.js';
+import { listAgentsAsync, panePidAsync } from './herdr.js';
 import { listSessions, findSessionByPid, readCompletion } from './dsh.js';
 import {
   decideTaskState,
@@ -34,8 +34,8 @@ const MAX_DELIVER_ATTEMPTS = 5;
 const attempts = new Map();
 
 /** Resolve pane → pid → dsh session. Persisted, so it is only done once. */
-function resolveSession(task, { panePidFn, sessionsFn }) {
-  const { pid, error } = panePidFn(task.pane_id);
+async function resolveSession(task, { panePidFn, sessionsFn }) {
+  const { pid, error } = await panePidFn(task.pane_id);
   if (error) return { error };
   const session = findSessionByPid(pid, sessionsFn());
   if (!session) return { error: `pane 的 pid ${pid} 不在 dsh 会话表里` };
@@ -88,8 +88,8 @@ export async function watchOnce(tasks, deps = {}) {
   const {
     notify = async () => {},
     now = Date.now(),
-    listAgentsFn = listAgents,
-    panePidFn = panePid,
+    listAgentsFn = listAgentsAsync,
+    panePidFn = panePidAsync,
     sessionsFn = listSessions,
     completionFn = readCompletion,
   } = deps;
@@ -105,7 +105,7 @@ export async function watchOnce(tasks, deps = {}) {
   result.checked = running.length;
   if (!running.length) return result;
 
-  const { agents } = listAgentsFn();
+  const { agents } = await listAgentsFn();
   const byPane = new Map(agents.map((a) => [a.paneId, a]));
   const sessions = sessionsFn();
 
@@ -115,7 +115,7 @@ export async function watchOnce(tasks, deps = {}) {
     // Learn which dsh session this pane owns. Only possible while it runs.
     let sessionId = task.session_id;
     if (!sessionId && agent) {
-      const resolved = resolveSession(task, { panePidFn, sessionsFn: () => sessions });
+      const resolved = await resolveSession(task, { panePidFn, sessionsFn: () => sessions });
       if (resolved.sessionId) {
         sessionId = resolved.sessionId;
         tasks.linkSession(task.id, { sessionId });

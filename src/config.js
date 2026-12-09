@@ -93,6 +93,7 @@ export const config = {
     model: process.env.MODEL_NAME || 'deepseek-v4-flash',
     maxTokens: Number(process.env.MODEL_MAX_TOKENS || 8192),
     timeoutMs: Number(process.env.MODEL_TIMEOUT_MS || 300_000),
+    promptCache: process.env.MODEL_PROMPT_CACHE !== '0',
   },
 
   agent: {
@@ -100,10 +101,23 @@ export const config = {
     maxToolResultChars: Number(process.env.AGENT_MAX_TOOL_RESULT || 12_000),
     historyMessages: Number(process.env.AGENT_HISTORY_MESSAGES || 16),
     maxDelegateDepth: Number(process.env.AGENT_MAX_DELEGATE_DEPTH || 2),
+    approvalGate: process.env.APPROVAL_GATE_ENABLED !== '0',
+    approvalExemptTools: csv(process.env.APPROVAL_EXEMPT_TOOLS),
+    approvalTtlMs: nonNegativeNumber(process.env.APPROVAL_TTL_MINUTES, 15) * 60_000,
+  },
+
+  feishuUi: {
+    cardsEnabled: process.env.FEISHU_CARDS_ENABLED !== '0',
+  },
+
+  retention: {
+    seenEventsDays: nonNegativeNumber(process.env.RETENTION_SEEN_DAYS, 7),
+    runsDays: nonNegativeNumber(process.env.RETENTION_RUNS_DAYS, 30),
   },
 
   security: {
     allowedOpenIds: csv(process.env.ALLOWED_OPEN_IDS),
+    adminOpenIds: csv(process.env.ADMIN_OPEN_IDS ?? process.env.ALLOWED_OPEN_IDS),
     /** Only private chats are served unless a chat id is explicitly allowed. */
     allowedChatIds: csv(process.env.ALLOWED_CHAT_IDS),
   },

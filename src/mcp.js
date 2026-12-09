@@ -8,6 +8,7 @@ import { log } from './log.js';
  *  - stateful  (mcp-atlassian): `initialize` returns `mcp-session-id`, which
  *    every later request must echo back in a header
  */
+
 /**
  * Split an SSE body into event payloads.
  *
@@ -54,10 +55,15 @@ async function readRpcResponse(res) {
         /* ignore frames that aren't pure JSON */
       }
     }
-    return { body: last, sessionId };
+    if (last !== null || res.ok) return { body: last, sessionId };
   }
 
-  return { body: JSON.parse(text), sessionId };
+  try {
+    return { body: JSON.parse(text), sessionId };
+  } catch (cause) {
+    if (!res.ok) return { body: { raw: text.slice(0, 2000) }, sessionId };
+    throw new Error(`Invalid JSON in MCP response (HTTP ${res.status})`, { cause });
+  }
 }
 
 export class McpClient {
@@ -68,6 +74,9 @@ export class McpClient {
     this.sessionId = undefined;
     this.tools = [];
     this.nextId = 1;
+    this.connected = false;
+    this.lastError = null;
+    this._initPromise = null;
   }
 
   /**
@@ -102,6 +111,7 @@ export class McpClient {
     if (allowReinit && this.#sessionLost(res, body)) {
       log.warn(`MCP[${this.name}] 会话已失效，重新初始化后重试`);
       this.sessionId = undefined;
+      this.connected = false;
       await this.init();
       return this.#request(payload, { expectResponse, allowReinit: false });
     }
@@ -116,29 +126,62 @@ export class McpClient {
   }
 
   async init() {
-    await this.#request({
-      jsonrpc: '2.0',
-      id: this.nextId++,
-      method: 'initialize',
-      params: {
-        protocolVersion: '2025-06-18',
-        capabilities: {},
-        clientInfo: { name: 'deputy-agent', version: '0.1.0' },
-      },
-    }, { allowReinit: false });
-    await this.#request(
-      { jsonrpc: '2.0', method: 'notifications/initialized' },
-      { expectResponse: false, allowReinit: false },
-    );
-    const listed = await this.#request({
-      jsonrpc: '2.0',
-      id: this.nextId++,
-      method: 'tools/list',
-      params: {},
-    });
-    this.tools = listed?.tools ?? [];
-    log.info(`MCP[${this.name}] 已连接，${this.tools.length} 个工具${this.sessionId ? '（有状态会话）' : ''}`);
-    return this;
+    if (this._initPromise) return this._initPromise;
+    this._initPromise = (async () => {
+      try {
+        await this.#request(
+          {
+            jsonrpc: '2.0',
+            id: this.nextId++,
+            method: 'initialize',
+            params: {
+              protocolVersion: '2025-06-18',
+              capabilities: {},
+              clientInfo: { name: 'deputy-agent', version: '0.1.0' },
+            },
+          },
+          { allowReinit: false },
+        );
+        await this.#request(
+          { jsonrpc: '2.0', method: 'notifications/initialized' },
+          { expectResponse: false, allowReinit: false },
+        );
+        const listed = await this.#request(
+          { jsonrpc: '2.0', id: this.nextId++, method: 'tools/list', params: {} },
+          { allowReinit: false },
+        );
+        this.tools = listed?.tools ?? [];
+        this.connected = true;
+        this.lastError = null;
+        log.info(`MCP[${this.name}] 已连接，${this.tools.length} 个工具${this.sessionId ? '（有状态会话）' : ''}`);
+        return this;
+      } catch (err) {
+        this.connected = false;
+        this.sessionId = undefined;
+        this.lastError = err?.message ?? String(err);
+        throw err;
+      } finally {
+        this._initPromise = null;
+      }
+    })();
+    return this._initPromise;
+  }
+
+  /** Lazily connect on first use if startup connection failed. */
+  async ensureConnected() {
+    if (this.connected) return this;
+    return this.init();
+  }
+
+  status() {
+    return {
+      name: this.name,
+      url: this.url,
+      connected: this.connected,
+      tools: this.tools.length,
+      stateful: Boolean(this.sessionId),
+      lastError: this.lastError,
+    };
   }
 
   has(name) {
@@ -146,6 +189,7 @@ export class McpClient {
   }
 
   async callTool(name, args = {}) {
+    if (!this.connected) await this.ensureConnected();
     const result = await this.#request({
       jsonrpc: '2.0',
       id: this.nextId++,
@@ -164,9 +208,24 @@ export class McpClient {
   }
 }
 
-/** Serialized init so sub-agents and the scheduler share one connection each. */
+/**
+ * Connect to all configured MCP servers in parallel without crashing startup if
+ * one server is temporarily unreachable — failed clients stay lazy and reconnect
+ * automatically on their first tool call.
+ */
 export async function connectAll(urls) {
-  const lark = await new McpClient({ name: 'lark', url: urls.lark }).init();
-  const atlassian = await new McpClient({ name: 'atlassian', url: urls.atlassian }).init();
-  return { lark, atlassian };
+  const entries = Object.entries(urls ?? {}).filter(([, url]) => Boolean(url));
+  const clients = {};
+  await Promise.all(
+    entries.map(async ([name, url]) => {
+      const client = new McpClient({ name, url });
+      clients[name] = client;
+      try {
+        await client.init();
+      } catch (err) {
+        log.warn(`MCP[${name}] 启动时连接失败（将在首次调用时自动重试）：${err?.message ?? err}`);
+      }
+    }),
+  );
+  return clients;
 }

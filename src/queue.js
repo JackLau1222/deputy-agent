@@ -12,7 +12,11 @@ export function enqueue(key, fn) {
     () => fn(),
     () => fn(),
   );
-  tails.set(key, next.catch(() => {}));
+  const tail = next.catch(() => {});
+  tails.set(key, tail);
+  tail.finally(() => {
+    if (tails.get(key) === tail) tails.delete(key);
+  });
   return next;
 }
 

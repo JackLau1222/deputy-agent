@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import { store } from './store.js';
 import { listSessions, readTailEvents, transcriptPath, sessionLabel } from './dsh.js';
 import { log } from './log.js';
@@ -100,7 +101,7 @@ export function buildNotice(session, events, turnEnd) {
   const reason = turnEnd?.data?.reason?.kind ?? 'completed';
   const abormal = reason !== 'completed';
 
-  const dir = (session.cwd || '').replace(process.env.HOME ?? '~', '~');
+  const dir = (session.cwd || '').replace(os.homedir(), '~');
   const lines = [
     abormal ? `⚠️ ${dir} 这一轮提前结束（${reason}）` : `✅ ${dir} 跑完了`,
     `时间 ${shortTime(turnEnd.time)}${duration ? ` · 用时 ${fmtDuration(duration)}` : ''}${toolCalls.length ? ` · ${toolCalls.length} 次工具调用` : ''}`,

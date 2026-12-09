@@ -1,0 +1,233 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createStore } from '../src/store.js';
+import { createTaskRegistry } from '../src/tasks.js';
+import { createOnceTaskRegistry } from '../src/once-tasks.js';
+import { createApprovalManager } from '../src/approvals.js';
+import { createCommandRouter } from '../src/commands.js';
+import { config } from '../src/config.js';
+import { runTool } from '../src/tools.js';
+
+function harness({ toolResult, isAdmin = () => false } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'deputy-cmd-'));
+  const store = createStore(path.join(dir, 'cmd.db'));
+  const tasks = createTaskRegistry(store);
+  const onceTasks = createOnceTaskRegistry(store);
+  const approvals = createApprovalManager(store);
+  const sent = [];
+  const toolCalls = [];
+
+  const router = createCommandRouter({
+    store,
+    sendText: async (chatId, text) => {
+      sent.push({ chatId, text });
+      return ['m1'];
+    },
+    runTool: async (name, input, ctx) => {
+      toolCalls.push({ name, input, ctx });
+      return toolResult ?? { ok: true, executed: name };
+    },
+    tasks,
+    onceTasks,
+    approvals,
+    buildDailyJiraReport: async () => ({ text: '日报正文', stats: { total: 1 } }),
+    startSelfEdit: async () => ({ ok: true }),
+    confirmSelfEdit: () => ({ ok: true }),
+    getMcp: () => ({
+      atlassian: { status: () => ({ name: 'atlassian', connected: true, tools: 7, lastError: null }) },
+    }),
+    getWsHealthy: () => true,
+    isAdmin,
+  });
+
+  return {
+    store,
+    tasks,
+    onceTasks,
+    approvals,
+    sent,
+    toolCalls,
+    router,
+    cleanup() {
+      store.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+/* ------------------------------ REQ-027 ------------------------------ */
+
+test('[REQ-027] /remind /reminders /unremind 完整闭环', async () => {
+  const h = harness();
+  try {
+    const msg = { chatId: 'oc_1', openId: 'ou_1', chatType: 'p2p' };
+
+    assert.equal(await h.router.dispatch(msg, '/remind 2026-12-09 16:00 开周会'), true);
+    const idMatch = h.sent.at(-1).text.match(/`([a-z0-9]{8})`/);
+    assert.ok(idMatch, '应返回 8 位提醒 id');
+    const id = idMatch[1];
+
+    assert.equal(await h.router.dispatch(msg, '/reminders'), true);
+    assert.match(h.sent.at(-1).text, /开周会/);
+
+    assert.equal(await h.router.dispatch(msg, `/unremind ${id}`), true);
+    assert.match(h.sent.at(-1).text, /已取消提醒/);
+    assert.equal(h.onceTasks.pending().length, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('[REQ-027] /approvals /approve /reject 审批闭环', async () => {
+  const h = harness();
+  try {
+    const msg = { chatId: 'oc_1', openId: 'ou_1', chatType: 'p2p' };
+    const rec = h.approvals.request({
+      chatId: 'oc_1',
+      tool: 'jira_add_comment',
+      input: { issue_key: 'A-1', body: 'ok' },
+    });
+
+    assert.equal(await h.router.dispatch(msg, '/approvals'), true);
+    assert.match(h.sent.at(-1).text, new RegExp(rec.id));
+    assert.match(h.sent.at(-1).text, /Jira A-1 添加评论：\nok/);
+
+    assert.equal(await h.router.dispatch(msg, `/approve ${rec.id}`), true);
+    assert.equal(h.toolCalls.length, 1);
+    assert.equal(h.toolCalls[0].name, 'jira_add_comment');
+    assert.deepEqual(h.toolCalls[0].ctx.bypassApproval, ['jira_add_comment']);
+    assert.match(h.sent.at(-1).text, /已执行审批/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('[REQ-027] /stats /health /help 正常输出且非命令返回 false', async () => {
+  const h = harness();
+  try {
+    const msg = { chatId: 'oc_1', openId: 'ou_1', chatType: 'p2p' };
+    const runId = h.store.startRun({ chatId: 'oc_1', agent: 'proxy', task: 'hi' });
+    h.store.finishRun(runId, { status: 'ok', reply: 'ok', tokensIn: 120, tokensOut: 40, cacheRead: 150, cacheCreation: 30 });
+
+    assert.equal(await h.router.dispatch(msg, '/stats 24'), true);
+    assert.match(h.sent.at(-1).text, /总请求：1/);
+    assert.match(h.sent.at(-1).text, /120/);
+    assert.match(h.sent.at(-1).text, /读取 150 · 创建 30 · 命中率 50\.0%/);
+
+    assert.equal(await h.router.dispatch(msg, '/health'), true);
+    assert.match(h.sent.at(-1).text, /atlassian: ✅ 已连接 \(7 工具\)/);
+    assert.match(h.sent.at(-1).text, /connected/);
+
+    assert.equal(await h.router.dispatch(msg, '/help'), true);
+    assert.match(h.sent.at(-1).text, /\/remind/);
+    assert.match(h.sent.at(-1).text, /\/approve/);
+    assert.match(h.sent.at(-1).text, /\/stats/);
+    assert.match(h.sent.at(-1).text, /\/health/);
+
+    assert.equal(await h.router.dispatch(msg, '帮我查一下 Jira'), false);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('[REQ-027] 审批校验发起用户，执行错误显示已批准但执行失败', async (t) => {
+  const h = harness({ toolResult: { isError: true, text: 'upstream refused' } });
+  t.after(h.cleanup);
+  const msg = { chatId: 'oc_1', openId: 'ou_owner', chatType: 'group' };
+  const rec = h.approvals.request({
+    chatId: msg.chatId, openId: msg.openId, tool: 'jira_add_comment', input: { issue_key: 'A-1', body: 'ok' },
+  });
+  for (const command of ['/approve', '/reject']) {
+    await h.router.dispatch({ ...msg, openId: 'ou_other' }, `${command} ${rec.id}`);
+    assert.match(h.sent.at(-1).text, /只能由发起人处理/);
+  }
+  assert.equal(h.toolCalls.length, 0);
+  assert.equal(await h.router.dispatch(msg, `批准 ${rec.id.toUpperCase()}`), true);
+  assert.match(h.sent.at(-1).text, /已批准，但执行失败：upstream refused/);
+  assert.equal(h.approvals.get(rec.id).status, 'approved');
+});
+
+test('[REQ-027] 提醒命令与工具隔离会话，只有配置的通知会话能管理无归属提醒', async (t) => {
+  const h = harness();
+  const previous = config.adminChatId;
+  config.adminChatId = 'oc_admin';
+  t.after(() => { config.adminChatId = previous; h.cleanup(); });
+  const msg = { chatId: 'oc_1', openId: 'ou_1', chatType: 'p2p' };
+  const admin = { ...msg, chatId: 'oc_admin' };
+  const add = (text, chatId) => h.onceTasks.add({ text, chatId, at: '2026-12-09 16:00' });
+  const own = add('own-meeting', msg.chatId);
+  const foreign = add('foreign-meeting', 'oc_other');
+  const unassigned = add('unassigned-meeting', null);
+
+  await h.router.dispatch(msg, '/reminders all');
+  assert.match(h.sent.at(-1).text, /own-meeting/);
+  assert.doesNotMatch(h.sent.at(-1).text, /foreign-meeting|unassigned-meeting/);
+  for (const item of [foreign, unassigned]) {
+    await h.router.dispatch(msg, `/unremind ${item.id}`);
+    assert.match(h.sent.at(-1).text, /没有找到提醒/);
+    assert.equal(h.onceTasks.get(item.id).status, 'pending');
+  }
+  const ctx = { chatId: msg.chatId, onceTasks: h.onceTasks };
+  assert.deepEqual((await runTool('list_reminders', {}, ctx)).reminders.map((r) => r.id), [own.id]);
+  assert.deepEqual(await runTool('cancel_reminder', { id: foreign.id }, ctx), { ok: false, reason: 'not-found' });
+  await h.router.dispatch(admin, '/reminders');
+  assert.match(h.sent.at(-1).text, /unassigned-meeting/);
+  assert.doesNotMatch(h.sent.at(-1).text, /foreign-meeting|own-meeting/);
+  await h.router.dispatch(admin, `/unremind ${unassigned.id}`);
+  assert.equal(h.onceTasks.get(unassigned.id).status, 'canceled');
+});
+
+test('[REQ-027] 裸词和精确命令不拦正常短句，/new 仅绕过派活审批', async (t) => {
+  const h = harness();
+  t.after(h.cleanup);
+  const msg = { chatId: 'oc_1', openId: 'ou_1', chatType: 'p2p' };
+  for (const phrase of ['重置 一下', '提醒 我明天开会', '提醒 2026-02-30 16:00 当天', '批准 这条', '/reset now', '/id now', '/help me', '/report now', '/agents now']) {
+    assert.equal(await h.router.dispatch(msg, phrase), false, phrase);
+  }
+  assert.equal(h.sent.length, 0);
+  assert.equal(await h.router.dispatch(msg, '提醒 2026-12-09 16:00 开会'), true);
+  assert.equal(await h.router.dispatch(msg, '/new 整理报告'), true);
+  assert.equal(h.toolCalls[0].name, 'spawn_agent');
+  assert.equal(h.toolCalls[0].ctx.openId, msg.openId);
+  assert.deepEqual(h.toolCalls[0].ctx.bypassApproval, ['spawn_agent']);
+});
+
+test('[REQ-027] 自改管理命令只允许私聊管理员，不影响查看状态与帮助', async (t) => {
+  const h = harness({ isAdmin: (msg) => msg.openId === 'ou_admin' });
+  t.after(h.cleanup);
+  const msg = { chatId: 'oc_1', openId: 'ou_nonadmin', chatType: 'p2p' };
+  await h.router.dispatch(msg, '/selfedit on');
+  assert.match(h.sent.at(-1).text, /⛔.*ADMIN_OPEN_IDS.*私聊/);
+  await h.router.dispatch({ ...msg, openId: 'ou_admin', chatType: 'group' }, '/se confirm');
+  assert.match(h.sent.at(-1).text, /⛔/);
+  assert.equal(h.store.getJson('selfedit:enabled', false), false);
+  await h.router.dispatch(msg, '/selfedit status');
+  assert.match(h.sent.at(-1).text, /还没有自改记录/);
+  await h.router.dispatch(msg, '/selfedit');
+  assert.match(h.sent.at(-1).text, /用法/);
+  await h.router.dispatch({ ...msg, openId: 'ou_admin' }, '/selfedit on');
+  assert.equal(h.store.getJson('selfedit:enabled'), true);
+});
+
+test('[REQ-027] 调度关闭时仍可登记提醒，健康状态提示调度和访问控制', async (t) => {
+  const h = harness();
+  const enabled = config.schedule.enabled;
+  const allow = config.security.allowedOpenIds;
+  config.schedule.enabled = false;
+  config.security.allowedOpenIds = [];
+  t.after(() => { config.schedule.enabled = enabled; config.security.allowedOpenIds = allow; h.cleanup(); });
+  const msg = { chatId: 'oc_1', openId: 'ou_1', chatType: 'p2p' };
+  await h.router.dispatch(msg, '/remind 2026-12-09 16:00 开会');
+  assert.match(h.sent.at(-1).text, /已登记[\s\S]+SCHEDULE_ENABLED=0/);
+  const reminder = await runTool('schedule_reminder', { at: '2026-12-09 16:00', text: '任务' }, {
+    chatId: msg.chatId, onceTasks: h.onceTasks,
+  });
+  assert.match(reminder.warning, /提醒已落库但定时投递已禁用/);
+  assert.equal(h.onceTasks.pending().length, 2);
+  await h.router.dispatch(msg, '/health');
+  assert.match(h.sent.at(-1).text, /ALLOWED_OPEN_IDS 未配置/);
+  assert.match(h.sent.at(-1).text, /SCHEDULE_ENABLED=0/);
+});

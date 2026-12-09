@@ -29,6 +29,13 @@
 | REQ-020 | 后台任务必须登记且可回看 | 任务落库（pane / cwd / 原任务 / 约定产物 / 状态）；完成判定优先看转录里**晚于派发时间**的 `turn/end`，其次看 herdr `completion_seq` 前进且已 idle；pane 消失判 `gone`、超时判 `timeout`；通知含任务号 / 名字 / 产物 / 正文，且只发一次 |
 | REQ-021 | 任务监督器必须主动把结果推给用户 | 每轮只调一次 `herdr agent list` 覆盖全部任务；pane → pid → 会话只解析一次并持久化；进程重启后补发已结束但未通知的任务；产物文件不存在时仍然发正文；pane 丢了用转录兜底 |
 | REQ-022 | 一次性定时任务只触发一次，重启不丢也不重发 | 绝对本地时间（分钟精度）落 sqlite；`pending → sending → fired` 用条件更新抢占，并发/多进程只发一次；重启时 `sending` 残留按已发送回收；宽限期内补发一次并标注原定时间，超出宽限标 `missed` 永不发送；CLI 支持 add/list/cancel/run，`--dry-run` 只打印本应发送的内容且不改状态；每日日报任务的定义与行为保持不变 |
+| REQ-023 | LLM 重试、Prompt Caching 与工具循环正确性 | 非 429 的 4xx 立抛；429/5xx 遵循 `Retry-After` 重试；缓存断点在 system 与末个工具；保留工具轮原始 `thinking` / `redacted_thinking` 块，不作为用户可见文本；只执行 agent 白名单内的工具，连续只读工具并行、其他工具串行且结果按原顺序，单工具异常不打断整批；父 agent 汇总子 agent 的 token 和缓存用量且不继承审批豁免；预算耗尽使用 `tool_choice: none` 保留缓存前缀，不支持时回退一次 |
+| REQ-024 | MCP 连接容错降级与按需懒连接 | `connectAll` 并行初始化，单个 MCP 不可达不阻塞启动；未连接客户端在首次 `callTool` 时重连；初始化时 `tools/list` 返回 404 不递归等待自身，普通调用遇到文本或 HTML 的会话过期 404 仍能重连一次 |
+| REQ-025 | 写操作审批闸门与敏感文件防护 | 默认拦截 Jira 写操作、文件写入、`agent_send`、`spawn_agent`、跨会话发消息和非只读 shell；系统直接发审批详情；确认或拒绝须匹配会话、发起人和有效期，批准只绕过该工具；文件变更或原目标会话消失则阻止执行；文件与目录工具检查词法路径和真实路径，不区分大小写地拒绝敏感凭证 |
+| REQ-026 | 飞书 Schema 2.0 卡片与进度生命周期 | Markdown 和进度卡片只用有效的 Schema 2.0 字段；进度发送、更新有序且限速，收尾等待在途更新；长正文或更新失败时先尽力把进度卡片标为完成，再发纯文本 |
+| REQ-027 | 命令路由、审批与提醒隔离 | 短命令和裸词别名不误匹配普通话语；自改管理限授权私聊；`/new` 和 `/approve` 仅绕过对应工具，执行失败明确告知；提醒查看和取消限当前会话（配置的通知会话可管理无归属提醒）；停用调度时警告；`/stats` 显示缓存命中率，`/health` 提示访问与调度配置，`/help` 由注册表生成 |
+| REQ-028 | SQLite 用量迁移、汇总与过期清理 | 既有数据库自动增加两项缓存计数列且保留旧记录；`runStats` 汇总请求、状态、token、缓存用量与平均耗时；`prune` 先终结过期的待审批单，再按阈值清理旧记录并保留近期记录 |
+| REQ-029 | 自改失败保留补丁与隔离文件，命令超时清理进程组 | 回滚时补丁包含白名单内新文件和所有已跟踪改动，还原跟踪文件，清理白名单内未跟踪文件，将其余未跟踪文件保存在 `state/selfedit/<id>-untracked/`；shell 和 verify 命令超时终止整个进程组（必要时升级 SIGKILL），输出按字节保留尾部 |
 
 ## 测试与需求的映射
 
@@ -52,3 +59,10 @@
 | REQ-020 | `tests/tasks.test.js` |
 | REQ-021 | `tests/taskwatch.test.js` |
 | REQ-022 | `tests/once-tasks.test.js` |
+| REQ-023 | `tests/llm.test.js`, `tests/agent-loop.test.js` |
+| REQ-024 | `tests/mcp.test.js` |
+| REQ-025 | `tests/approvals.test.js` |
+| REQ-026 | `tests/feishu.test.js` |
+| REQ-027 | `tests/commands.test.js` |
+| REQ-028 | `tests/store.test.js` |
+| REQ-029 | `tests/selfedit.test.js`, `tests/proc.test.js` |

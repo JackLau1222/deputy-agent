@@ -100,6 +100,21 @@ const SCHEMA = `
     fired_at   INTEGER
   );
   CREATE INDEX IF NOT EXISTS idx_once_tasks_due ON once_tasks (status, due_at);
+
+  -- Code-enforced human-in-the-loop approvals for mutating tools.
+  CREATE TABLE IF NOT EXISTS approvals (
+    id          TEXT PRIMARY KEY,
+    chat_id     TEXT    NOT NULL,
+    open_id     TEXT,
+    tool        TEXT    NOT NULL,
+    input_json  TEXT    NOT NULL,
+    summary     TEXT    NOT NULL,
+    status      TEXT    NOT NULL,
+    created_at  INTEGER NOT NULL,
+    expires_at  INTEGER NOT NULL,
+    resolved_at INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS idx_approvals_chat ON approvals (chat_id, status, created_at);
 `;
 
 /**
@@ -109,6 +124,19 @@ const SCHEMA = `
 export function createStore(dbPath, historyLimit = () => config.agent.historyMessages) {
   const db = new DatabaseSync(dbPath);
   db.exec(SCHEMA);
+  // Hold a write lock while inspecting the schema so concurrent opens cannot
+  // both try to add the same columns.
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const columns = new Set(db.prepare('PRAGMA table_info(runs)').all().map(({ name }) => name));
+    if (!columns.has('cache_read')) db.exec('ALTER TABLE runs ADD COLUMN cache_read INTEGER DEFAULT 0');
+    if (!columns.has('cache_creation')) db.exec('ALTER TABLE runs ADD COLUMN cache_creation INTEGER DEFAULT 0');
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    db.close();
+    throw err;
+  }
 
   const stmts = {
     seenInsert: db.prepare('INSERT OR IGNORE INTO seen_events (event_id, ts) VALUES (?, ?)'),
@@ -148,7 +176,7 @@ export function createStore(dbPath, historyLimit = () => config.agent.historyMes
     ),
 
     runFinish: db.prepare(
-      'UPDATE runs SET status = ?, reply = ?, tokens_in = ?, tokens_out = ?, ended_at = ? WHERE id = ?',
+      'UPDATE runs SET status = ?, reply = ?, tokens_in = ?, tokens_out = ?, cache_read = ?, cache_creation = ?, ended_at = ? WHERE id = ?',
     ),
 
     taskInsert: db.prepare(
@@ -179,6 +207,12 @@ export function createStore(dbPath, historyLimit = () => config.agent.historyMes
       'SELECT * FROM once_tasks WHERE status = ? ORDER BY due_at ASC, created_at ASC LIMIT ?',
     ),
     onceAll: db.prepare('SELECT * FROM once_tasks ORDER BY due_at ASC, created_at ASC LIMIT ?'),
+    onceByStatusForChat: db.prepare(
+      'SELECT * FROM once_tasks WHERE status = ? AND (chat_id = ? OR (? = 1 AND chat_id IS NULL)) ORDER BY due_at ASC, created_at ASC LIMIT ?',
+    ),
+    onceAllForChat: db.prepare(
+      'SELECT * FROM once_tasks WHERE (chat_id = ? OR (? = 1 AND chat_id IS NULL)) ORDER BY due_at ASC, created_at ASC LIMIT ?',
+    ),
     onceDue: db.prepare(
       "SELECT * FROM once_tasks WHERE status = 'pending' AND due_at <= ? ORDER BY due_at ASC LIMIT ?",
     ),
@@ -194,7 +228,45 @@ export function createStore(dbPath, historyLimit = () => config.agent.historyMes
     onceRecoverSending: db.prepare(
       "UPDATE once_tasks SET status = 'fired', fired_at = ?, note = ? WHERE status = 'sending'",
     ),
+
+    approvalInsert: db.prepare(
+      `INSERT INTO approvals (id, chat_id, open_id, tool, input_json, summary, status, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+    ),
+    approvalGet: db.prepare('SELECT * FROM approvals WHERE id = ?'),
+    approvalPendingForChat: db.prepare(
+      "SELECT * FROM approvals WHERE chat_id = ? AND status = 'pending' AND expires_at > ? ORDER BY created_at DESC LIMIT ?",
+    ),
+    approvalResolve: db.prepare(
+      "UPDATE approvals SET status = ?, resolved_at = ? WHERE id = ? AND status = 'pending'",
+    ),
+    approvalExpire: db.prepare(
+      "UPDATE approvals SET status = 'expired', resolved_at = ? WHERE status = 'pending' AND expires_at <= ?",
+    ),
+
+    pruneSeen: db.prepare('DELETE FROM seen_events WHERE ts < ?'),
+    pruneRuns: db.prepare('DELETE FROM runs WHERE started_at < ?'),
+    pruneApprovals: db.prepare("DELETE FROM approvals WHERE status != 'pending' AND created_at < ?"),
+
+    runStats: db.prepare(
+      `SELECT
+         COUNT(*) AS total,
+         SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) AS ok_count,
+         SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS error_count,
+         SUM(CASE WHEN status = 'truncated' THEN 1 ELSE 0 END) AS truncated_count,
+         COALESCE(SUM(tokens_in), 0) AS tokens_in,
+         COALESCE(SUM(tokens_out), 0) AS tokens_out,
+         COALESCE(SUM(cache_read), 0) AS cache_read,
+         COALESCE(SUM(cache_creation), 0) AS cache_creation,
+         COALESCE(AVG(CASE WHEN ended_at IS NOT NULL AND started_at IS NOT NULL THEN ended_at - started_at END), 0) AS avg_ms
+       FROM runs
+       WHERE started_at >= ?`,
+    ),
   };
+
+  function expireApprovals(now = Date.now()) {
+    return Number(stmts.approvalExpire.run(now, now).changes);
+  }
 
   return {
     /** Returns true the first time an event id is seen; false on redelivery. */
@@ -239,9 +311,9 @@ export function createStore(dbPath, historyLimit = () => config.agent.historyMes
       return Number(info.lastInsertRowid);
     },
 
-    finishRun(id, { status, reply, tokensIn = 0, tokensOut = 0 }) {
+    finishRun(id, { status, reply, tokensIn = 0, tokensOut = 0, cacheRead = 0, cacheCreation = 0 }) {
       try {
-        stmts.runFinish.run(status, reply ?? null, tokensIn, tokensOut, Date.now(), id);
+        stmts.runFinish.run(status, reply ?? null, tokensIn, tokensOut, cacheRead, cacheCreation, Date.now(), id);
       } catch {
         /* bookkeeping must never break a reply */
       }
@@ -372,6 +444,14 @@ export function createStore(dbPath, historyLimit = () => config.agent.historyMes
       return stmts.onceAll.all(limit);
     },
 
+    onceTasksByStatusForChat(status, chatId, includeNull, limit = 100) {
+      return stmts.onceByStatusForChat.all(status, chatId, Number(Boolean(includeNull)), limit);
+    },
+
+    allOnceTasksForChat(chatId, includeNull, limit = 200) {
+      return stmts.onceAllForChat.all(chatId, Number(Boolean(includeNull)), limit);
+    },
+
     dueOnceTasks(now = Date.now(), limit = 50) {
       return stmts.onceDue.all(now, limit);
     },
@@ -394,6 +474,59 @@ export function createStore(dbPath, historyLimit = () => config.agent.historyMes
       return Number(stmts.onceRecoverSending.run(firedAt, note).changes);
     },
 
+    /* ---- write-tool approvals ---- */
+    createApproval({ id, chatId, openId = null, tool, input, summary, createdAt = Date.now(), expiresAt }) {
+      stmts.approvalInsert.run(
+        id,
+        chatId,
+        openId,
+        tool,
+        JSON.stringify(input ?? {}),
+        summary,
+        createdAt,
+        expiresAt,
+      );
+      return stmts.approvalGet.get(id);
+    },
+
+    getApproval(id) {
+      return stmts.approvalGet.get(id) ?? null;
+    },
+
+    pendingApprovals(chatId, now = Date.now(), limit = 20) {
+      return stmts.approvalPendingForChat.all(chatId, now, limit);
+    },
+
+    resolveApproval(id, status, resolvedAt = Date.now()) {
+      return Number(stmts.approvalResolve.run(status, resolvedAt, id).changes) === 1;
+    },
+
+    expireApprovals,
+
+    /* ---- observability & retention ---- */
+    runStats(sinceMs = 0) {
+      const row = stmts.runStats.get(sinceMs) ?? {};
+      return {
+        total: Number(row.total ?? 0),
+        ok: Number(row.ok_count ?? 0),
+        error: Number(row.error_count ?? 0),
+        truncated: Number(row.truncated_count ?? 0),
+        tokensIn: Number(row.tokens_in ?? 0),
+        tokensOut: Number(row.tokens_out ?? 0),
+        cacheRead: Number(row.cache_read ?? 0),
+        cacheCreation: Number(row.cache_creation ?? 0),
+        avgMs: Math.round(Number(row.avg_ms ?? 0)),
+      };
+    },
+
+    prune({ seenBeforeMs = 0, runsBeforeMs = 0, approvalsBeforeMs = 0, now = Date.now() } = {}) {
+      const expired = expireApprovals(now);
+      const seen = seenBeforeMs > 0 ? Number(stmts.pruneSeen.run(seenBeforeMs).changes) : 0;
+      const runs = runsBeforeMs > 0 ? Number(stmts.pruneRuns.run(runsBeforeMs).changes) : 0;
+      const approvals = approvalsBeforeMs > 0 ? Number(stmts.pruneApprovals.run(approvalsBeforeMs).changes) : 0;
+      return { seen, runs, approvals, expired };
+    },
+
     close() {
       try {
         db.close();
@@ -404,4 +537,29 @@ export function createStore(dbPath, historyLimit = () => config.agent.historyMes
   };
 }
 
-export const store = createStore(path.join(config.dataDir, 'deputy-agent.db'));
+let defaultStore = null;
+
+function getDefaultStore() {
+  if (!defaultStore) {
+    defaultStore = createStore(path.join(config.dataDir, 'deputy-agent.db'));
+  }
+  return defaultStore;
+}
+
+/**
+ * Lazy singleton proxy over the live database.
+ *
+ * Opening SQLite lazily means importing `createStore` or any module that
+ * references `store` (e.g., in parallel unit tests or pure helpers) never
+ * touches or locks `state/deputy-agent.db` until a method is actually called.
+ */
+export const store = new Proxy(
+  {},
+  {
+    get(_target, prop) {
+      const target = getDefaultStore();
+      const val = target[prop];
+      return typeof val === 'function' ? val.bind(target) : val;
+    },
+  },
+);

@@ -62,6 +62,179 @@ export async function sendText(chatId, text) {
   return ids;
 }
 
+/* ------------------------------------------------------------------ *
+ * Feishu Interactive Cards (Schema 2.0) — Markdown rendering + live
+ * in-place progress updates. Falls back to plain text on failure.
+ * ------------------------------------------------------------------ */
+
+/**
+ * Build a Schema 2.0 Interactive Card with native Markdown rendering.
+ * Pure function so card payloads can be unit tested without Feishu.
+ */
+export function buildMarkdownCard({ title = '', markdown = '', template = 'blue', footer = '' } = {}) {
+  const body = String(markdown ?? '').trim() || '（空消息）';
+  const elements = [{ tag: 'markdown', content: body }];
+  if (footer) {
+    elements.push({ tag: 'hr' });
+    elements.push({ tag: 'markdown', content: `<font color='grey'>${footer}</font>` });
+  }
+  const card = {
+    schema: '2.0',
+    config: { update_multi: true },
+    body: { elements },
+  };
+  if (title) {
+    card.header = {
+      title: { tag: 'plain_text', content: title },
+      template,
+    };
+  }
+  return card;
+}
+
+/** Build a compact live-progress card shown while the agent runs tools. */
+export function buildProgressCard({ title = '处理中…', steps = [], footer = '' } = {}) {
+  const body = steps.length
+    ? steps.slice(-8).map((s) => `- ${s}`).join('\n')
+    : '正在分析请求…';
+  return buildMarkdownCard({ title, markdown: body, template: 'wathet', footer });
+}
+
+/** Serialize progress updates and drain in-flight writes before the final reply. */
+export function createProgressCardController({
+  chatId,
+  sendCardFn = sendCard,
+  updateCardFn = updateCard,
+  build = buildProgressCard,
+  throttleMs = 1200,
+}) {
+  const steps = [];
+  let chain = Promise.resolve();
+  let cardMessageId = null;
+  let sentInitial = false;
+  let finalized = false;
+  let updateQueued = false;
+  let published = 0;
+  let lastUpdate = 0;
+  let timer;
+
+  function snapshot() {
+    published = steps.length;
+    lastUpdate = Date.now();
+    return build({ title: '正在处理…', steps: steps.slice() });
+  }
+
+  function scheduleUpdate() {
+    if (finalized || !cardMessageId || updateQueued || timer || published === steps.length) return;
+    const wait = throttleMs - (Date.now() - lastUpdate);
+    if (wait > 0) {
+      timer = setTimeout(() => {
+        timer = undefined;
+        scheduleUpdate();
+      }, wait);
+      timer.unref?.();
+      return;
+    }
+
+    updateQueued = true;
+    chain = chain.then(async () => {
+      if (!finalized) await updateCardFn(cardMessageId, snapshot());
+    }).catch((err) => log.debug('更新进度卡片失败:', err?.message ?? err))
+      .finally(() => {
+        updateQueued = false;
+        scheduleUpdate();
+      });
+  }
+
+  return {
+    push(line) {
+      if (finalized) return;
+      steps.push(line);
+      if (sentInitial) {
+        scheduleUpdate();
+        return;
+      }
+      sentInitial = true;
+      chain = chain.then(async () => {
+        cardMessageId = await sendCardFn(chatId, snapshot());
+      }).catch((err) => log.debug('发送进度卡片失败:', err?.message ?? err))
+        .finally(scheduleUpdate);
+    },
+
+    async finalize() {
+      finalized = true;
+      clearTimeout(timer);
+      await chain;
+      return cardMessageId;
+    },
+  };
+}
+
+export async function sendCard(chatId, card) {
+  if (!chatId) throw new Error('sendCard: 缺少 chatId');
+  const res = await getClient().im.message.create({
+    params: { receive_id_type: 'chat_id' },
+    data: {
+      receive_id: chatId,
+      msg_type: 'interactive',
+      content: JSON.stringify(card),
+    },
+  });
+  if (res?.code && res.code !== 0) {
+    throw new Error(`飞书卡片发送失败 code=${res.code}: ${res.msg ?? JSON.stringify(res).slice(0, 200)}`);
+  }
+  return res?.data?.message_id ?? null;
+}
+
+export async function updateCard(messageId, card) {
+  if (!messageId) return false;
+  try {
+    const res = await getClient().im.message.patch({
+      path: { message_id: messageId },
+      data: { content: JSON.stringify(card) },
+    });
+    if (res?.code && res.code !== 0) {
+      log.debug(`更新飞书卡片失败 code=${res.code}: ${res.msg ?? ''}`);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    log.debug('更新飞书卡片异常:', err?.message ?? err);
+    return false;
+  }
+}
+
+/**
+ * Send a reply as a Markdown card when cards are enabled and the payload fits
+ * in one card; falls back seamlessly to plain-text `sendText` on error or when
+ * cards are disabled / text is huge.
+ */
+export async function sendRichReply(chatId, text, { title = '', footer = '', template = 'blue', cardMessageId = null } = {}) {
+  const body = String(text ?? '').trim() || '（空消息）';
+  if (config.feishuUi.cardsEnabled && body.length <= 6000) {
+    const card = buildMarkdownCard({ title, markdown: body, template, footer });
+    if (cardMessageId) {
+      const patched = await updateCard(cardMessageId, card);
+      if (patched) return [cardMessageId];
+    } else {
+      try {
+        const id = await sendCard(chatId, card);
+        if (id) return [id];
+      } catch (err) {
+        log.warn('卡片发送失败，降级为纯文本:', err?.message ?? err);
+      }
+    }
+  }
+  if (cardMessageId) {
+    await updateCard(cardMessageId, buildMarkdownCard({
+      title: '已完成',
+      markdown: '✅ 已完成，结果见下一条消息',
+      template: 'green',
+    }));
+  }
+  return sendText(chatId, body);
+}
+
 
 /**
  * IPv4 of the interface carrying the default route.

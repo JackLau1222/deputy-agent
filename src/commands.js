@@ -2,6 +2,7 @@ import { config } from './config.js';
 import { log } from './log.js';
 import { bindMessageSession } from './reply-routing.js';
 import { parseSpawnArgs, SPAWN_USAGE } from './spawn-command.js';
+import { modelCatalog, resolveModel } from './model-selection.js';
 import { formatDuration, shortenPath } from './tasks.js';
 import { formatLocalDateTime, parseLocalDateTime } from './once-tasks.js';
 import { describeToolAction } from './approvals.js';
@@ -99,24 +100,25 @@ export function createCommandRouter(deps) {
       name: '/model',
       aliases: ['模型', '/models'],
       bareArgs: (args) => args.length === 1,
-      help: '/model [模型名|reset] —— 查看、设置或重置当前后端的模型',
+      help: '/model [模型名或简称|reset] —— 查看、设置或重置当前后端的模型',
       async run({ msg, args }) {
         const { backend, model, modelKey, override } = chatSettings(store, msg.chatId);
-        const choices = config.models.choices;
         const name = args.join(' ');
-        if (!name) {
-          const available = choices.length || backend !== 'grok' ? choices : await listModels();
+        if (!name || name === 'list') {
+          const available = await modelCatalog(backend, listModels);
+          const missing = backend === 'grok' ? '暂时无法获取 Grok 模型列表，请稍后重试' : '未提供列表，可直接输入模型名';
           return sendText(msg.chatId, [`当前后端：${backend}`, `模型：${model || 'CLI 默认模型'}（${override ? '会话覆盖' : '默认'}）`,
-            `可选模型：${available.length ? available.join('、') : '未提供列表，可直接输入模型名'}`,
-            '用法：/model <模型名> 或 /model reset'].join('\n'));
+            `可选模型：${available.length ? available.join('、') : missing}`,
+            '用法：/model <模型名或简称> 或 /model reset'].join('\n'));
         }
         if (['reset', 'default'].includes(name.toLowerCase())) {
           store.setJson(modelKey, null);
           return sendText(msg.chatId, `已恢复 ${backend} 默认模型：${defaultModelFor(backend) || 'CLI 默认模型'}`);
         }
-        if (choices.length && !choices.includes(name)) return sendText(msg.chatId, `不支持该模型。可选：${choices.join('、')}`);
-        store.setJson(modelKey, name);
-        return sendText(msg.chatId, `已设置 ${backend} 会话模型：${name}`);
+        const resolved = await resolveModel(backend, name, listModels);
+        if (resolved.error) return sendText(msg.chatId, resolved.error);
+        store.setJson(modelKey, resolved.model);
+        return sendText(msg.chatId, `已设置 ${backend} 会话模型：${resolved.model}`);
       },
     },
     managed('/agents', '—— 查看本机 agent、Herdr 窗口、状态和订阅', ['会话', 'agents'], { exact: true }),
@@ -144,12 +146,15 @@ export function createCommandRouter(deps) {
 
         const { backend, model } = chatSettings(store, msg.chatId);
         const agent = parsed.agent || (['grok', 'claude', 'codex'].includes(backend) ? backend : config.spawn.agent);
-        const spawnModel = parsed.model || (agent === backend ? model : '');
-        await sendText(msg.chatId, `好的，正在启动 ${agent} agent 跑：${parsed.task.slice(0, 80)}`);
+        const requested = parsed.model || (agent === backend ? model : '');
+        const { model: spawnModel, error } = await resolveModel(agent, requested, listModels);
+        if (error) return sendText(msg.chatId, error);
+        const selected = spawnModel && requested !== spawnModel ? `${requested} → ${spawnModel}` : spawnModel;
+        await sendText(msg.chatId, `好的，正在启动 ${agent}${selected ? `（${selected}）` : ''} agent 跑：${parsed.task.slice(0, 80)}`);
 
         // Fire and forget: spawn_agent is async so it never blocks the event loop or queue.
         runTool('spawn_agent', { ...parsed, agent, ...(spawnModel ? { model: spawnModel } : {}), cwd: parsed.cwd || config.workspace }, {
-          chatId: msg.chatId, openId: msg.openId, chatType: msg.chatType, control, bypassApproval: ['spawn_agent'],
+          chatId: msg.chatId, openId: msg.openId, chatType: msg.chatType, control, listModels, bypassApproval: ['spawn_agent'],
         })
           .then(async (res) => {
             if (res?.ok && res.mode === 'terminal') {
@@ -349,6 +354,8 @@ export function createCommandRouter(deps) {
             mcp: getMcp(),
             sendText,
             workspace: config.workspace,
+            approved: true,
+            listModels,
             bypassApproval: [rec.tool],
           });
         } catch (err) {

@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { modelArgument } from './spawn-command.js';
 
 const KEY = 'recurring:jobs:v1';
 const HOUR = 3_600_000;
@@ -14,7 +15,10 @@ function parseAdd(args) {
     const flag = args[i++];
     if (flag === '--') break;
     const key = flag.slice(2);
-    const value = args[i++];
+    const arg = key === 'model' ? modelArgument(args, i) : { value: args[i], index: i };
+    if (arg.error) return arg;
+    const { value } = arg;
+    i = arg.index + 1;
     if (!['name', 'every', 'agent', 'cwd', 'model', 'target'].includes(key)
       || Object.hasOwn(opts, key) || !value || value.startsWith('--')) {
       return { error: `参数无效或重复：${flag}\n${USAGE}` };
@@ -86,7 +90,7 @@ export function createRecurring({ store, resolve, spawn, send, notify, now = Dat
       jobs.push(job);
       save();
       if (pending) return `已创建计划 #${job.id}「${name}」，首轮已启动，等待任务 #${job.taskId} 确认原会话。`;
-      return `已创建计划 #${job.id}「${name}」，每 ${every} 执行，${job.kind} 会话 ${job.sessionId}。${target ? '' : '首轮已启动。'}`;
+      return `已创建计划 #${job.id}「${name}」，每 ${every} 执行，${job.kind} 会话 ${job.sessionId}。${job.model ? `模型：${job.model}。` : ''}${target ? '' : '首轮已启动。'}`;
     } finally {
       creating.delete(key);
     }

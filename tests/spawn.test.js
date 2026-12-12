@@ -38,6 +38,36 @@ test('[REQ-033] spawn tool forwards launcher flags before literal task and regis
   assert.equal((await runTool('spawn_agent', opts, ctx)).watching, true);
 });
 
+test('[REQ-049] proxy and scheduled spawns resolve the model before approval or opening any window', async t => {
+  const saved = config.models.choices;
+  config.models.choices = [];
+  t.after(() => { config.models.choices = saved; });
+  const argv = [], requests = [];
+  const ctx = {
+    chatId: 'chat', listModels: async () => ['gemini-4-neon', 'gemini-4-carbon'],
+    approvalGate: true, approvalExemptTools: [],
+    approvals: { request(req) { requests.push(req); return { id: 'abc123', summary: 'start' }; } },
+    execSpawnScript: async (_, args) => {
+      argv.push(args);
+      return { status: 1, stderr: 'stopped before launch', stdout: '' };
+    },
+  };
+  const input = { agent: 'grok', model: 'neon', task: 'inspect' };
+  await runTool('spawn_agent', input, ctx);
+  assert.equal(requests[0].input.model, 'gemini-4-neon');
+  assert.equal(argv.length, 0);
+  ctx.bypassApproval = ['spawn_agent'];
+  await runTool('spawn_agent', input, ctx);
+  assert.equal(argv[0][argv[0].indexOf('--model') + 1], 'gemini-4-neon');
+  assert.match((await runTool('spawn_agent', { ...input, model: 'gemini' }, ctx)).error, /多个/);
+  ctx.listModels = async () => ['gemini-4-neon-preview'];
+  const stale = await runTool('spawn_agent', requests[0].input, { ...ctx, approved: true });
+  assert.match(stale.error, /审批/);
+  ctx.listModels = async () => [];
+  assert.match((await runTool('spawn_agent', input, ctx)).error, /模型列表/);
+  assert.equal(argv.length, 1);
+});
+
 test('[REQ-033] /new long flags preserve -m in task; auto/herdr/terminal resolution', () => {
   assert.deepEqual(parseSpawnArgs('--agent claude --model opus git commit -m fix'), {
     task: 'git commit -m fix', cwd: '', split: false, name: '', agent: 'claude', model: 'opus',

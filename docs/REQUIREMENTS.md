@@ -55,6 +55,7 @@
 | REQ-046 | 排队期间二次核验 | 真正写入前发现目标转忙时保留队首与原始时限；未知投递结果不得自动重发 |
 | REQ-047 | Codex 延迟注册 | 已启动但未拿到会话 ID 的周期任务按原任务号持久等待，不能重复启动或凭目录猜测，身份确认后才允许后续下发 |
 | REQ-048 | Grok 原生轮次与正文精确关联 | 忽略 `usage:` 子任务计费行；按原生 turnId 定位已完成快照和最终助手正文，不依赖导出 Markdown 的第 N 个用户提示。支持系统触发、重复提问、跨轮补发；不得转发工具、推理或其他轮次内容；无法确认正文时不得报告空白成功 |
+| REQ-049 | 按可用模型列表解析模型简称 | `/new --model`、`/model` 和 `spawn_agent` 使用目标后端的模型列表（优先 `MODEL_CHOICES`）；完整 ID 优先，支持简称、带引号的自然语言名称和轻微拼写错误。唯一匹配时显示并使用规范 ID；歧义或无匹配时提示候选，不启动、不改设置、不猜版本 |
 
 ## 测试与需求的映射
 
@@ -104,3 +105,4 @@
 | REQ-046 | `tests/control.test.js` |
 | REQ-047 | `tests/recurring.test.js`, `tests/taskwatch.test.js` |
 | REQ-048 | `tests/grok-turns.test.js`, `tests/sessions.test.js`, `tests/control.test.js` |
+| REQ-049 | `tests/commands.test.js`, `tests/spawn.test.js`, `tests/recurring.test.js` |

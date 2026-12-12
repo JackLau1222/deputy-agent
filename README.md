@@ -37,6 +37,8 @@ $EDITOR ~/.config/deputy-agent/deputy-agent.env
 
 在私聊中发 `/agent` 查看后端和可用性，`/agent codex` 切换；配置了管理员时仅管理员能切换。`/model` 查看模型，`/model <模型名>` 设置，`/model reset` 恢复默认。设置按会话和后端隔离，不会丢失 CLI 会话。`MODEL_CHOICES` 可设置模型白名单；未设置时，Grok 尝试列出本地模型。`/reset` 则清空对话及各 CLI 续接记录。
 
+`/new --model neon 检查测试` 只为本次任务选模型；`/model neon` 则保存当前聊天的设置。Deputy 在启动前先查 `MODEL_CHOICES`，未配置时 Grok 使用本机 `grok models` 列表（缓存 5 分钟）。只从列表中选择，完整 ID 优先，支持简称、轻微拼写错误及带空格的名称，如 `--model "Gemini Neon"`、`--model "最新的 Astra"`。多个版本时默认提示候选；明确要求“最新”才会在同一系列内比较版本号。没有唯一匹配时不会启动或改变设置。`/schedule add` 和代理派活也使用相同规则。其他后端没有配置列表时仍按原名传递。
+
 ## 本地验证（不经过飞书）
 
 ```bash

@@ -126,6 +126,61 @@ test('[REQ-032] /model lists, validates, isolates overrides by chat/backend and 
   assert.equal(h.store.getJson(`chat:model:grok:${dm.chatId}`), null);
 });
 
+test('[REQ-049] /new resolves a unique model nickname before spawning and keeps task text separate', async t => {
+  const choices = config.models.choices;
+  config.models.choices = [];
+  t.after(() => { config.models.choices = choices; });
+  const h = harness({ listModels: async () => ['gemini-4-neon', 'gemini-4-carbon', 'grok-4.7', 'gpt-6.3-astra'] });
+  t.after(h.cleanup);
+  h.store.setJson(`chat:backend:${dm.chatId}`, 'claude');
+  for (const ref of ['neon', 'NEON', 'gemini4neon', '"Gemini Neon"', "'neon 模型'", 'neom', 'neno']) {
+    const before = h.toolCalls.length;
+    await h.router.dispatch(dm, `/new --agent grok --model ${ref} --name work git commit -m fix`);
+    assert.equal(h.toolCalls.length, before + 1, ref);
+    const { input } = h.toolCalls.at(-1);
+    assert.equal(input.model, 'gemini-4-neon', ref);
+    assert.equal(input.task, 'git commit -m fix');
+    assert.equal(input.name, 'work');
+    assert.match(h.sent.at(-2).text, /gemini-4-neon/);
+  }
+  assert.equal(h.store.getJson(`chat:model:grok:${dm.chatId}`), null);
+  await h.router.dispatch(dm, '/new --agent claude --model neon test');
+  assert.equal(h.toolCalls.at(-1).input.model, 'neon', 'never use the Grok catalog for another CLI');
+});
+
+test('[REQ-049] /model and /new prefer exact names and clarify ambiguous or unavailable models without side effects', async t => {
+  const choices = config.models.choices;
+  config.models.choices = [];
+  t.after(() => { config.models.choices = choices; });
+  let catalog = ['gemini-4-neon', 'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6-astra', 'grok-4.7'];
+  const h = harness({ listModels: async () => catalog });
+  t.after(h.cleanup);
+  h.store.setJson(`chat:backend:${dm.chatId}`, 'grok');
+  const key = `chat:model:grok:${dm.chatId}`;
+  const dispatch = async text => { await h.router.dispatch(dm, text); return h.sent.at(-1).text; };
+  assert.match(await dispatch('/model 用 Gemini 的 Neon 模型'), /gemini-4-neon/);
+  assert.equal(h.store.getJson(key), 'gemini-4-neon');
+  assert.match(await dispatch('/new --model astra check'), /gpt-6\.3-astra.*gpt-6\.2-astra/);
+  assert.match(await dispatch('/model astra'), /多个/);
+  assert.match(await dispatch('/new --model missing check'), /不支持|找不到/);
+  assert.match(await dispatch('/new --model gpt-6.4-astra check'), /不支持|找不到/);
+  assert.match(await dispatch('/new --model "neon check'), /引号/);
+  assert.equal(h.toolCalls.length, 0);
+  assert.equal(h.store.getJson(key), 'gemini-4-neon');
+  assert.match(await dispatch('/model 最新的 Astra'), /gpt-6\.3-astra/);
+  assert.equal(h.store.getJson(key), 'gpt-6.3-astra');
+  await dispatch('/new --model "astra 6.3" check');
+  assert.equal(h.toolCalls.at(-1).input.model, 'gpt-6.3-astra');
+  catalog = [...catalog, 'neon'];
+  await dispatch('/new --model neon check');
+  assert.equal(h.toolCalls.at(-1).input.model, 'neon');
+  config.models.choices = ['private-neon'];
+  await dispatch('/new --model neon check');
+  assert.equal(h.toolCalls.at(-1).input.model, 'private-neon');
+  assert.match(await dispatch('/new --model gemini-4-neon check'), /不支持|找不到/);
+  assert.equal(h.toolCalls.length, 3);
+});
+
 test('[REQ-033] /new terminal wording and model precedence; /agents includes tracked window', async (t) => {
   const h = harness({ toolResult: { ok: true, mode: 'terminal', agent: 'codex', name: 'task', cwd: '/tmp', taskId: 99 } });
   t.after(h.cleanup);

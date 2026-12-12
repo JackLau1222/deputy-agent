@@ -62,6 +62,19 @@ test('[REQ-040] spawn once now, persist the running session, and send only to th
   assert.deepEqual(msg, owner);
 });
 
+test('[REQ-049] a quoted schedule model keeps its words separate from the task and stores the resolved ID', async () => {
+  const { command, jobs } = fixture({
+    spawn: async input => {
+      assert.equal(input.model, 'Gemini Neon');
+      assert.equal(input.task, 'inspect --all');
+      return { ...session, ok: true, model: 'gemini-4-neon' };
+    },
+  });
+  const result = await command('add --name check --every 30m --model "Gemini Neon" inspect --all');
+  assert.match(result, /gemini-4-neon/);
+  assert.equal(jobs.list(owner.chatId)[0].model, 'gemini-4-neon');
+});
+
 test('[REQ-040] bind a target without launching, coalesce downtime and claim before awaiting delivery', async () => {
   const delivery = Promise.withResolvers();
   const started = Promise.withResolvers();

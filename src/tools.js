@@ -5,6 +5,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { config } from './config.js';
+import { resolveModel } from './model-selection.js';
 import { log } from './log.js';
 import {
   listAllSessions,
@@ -594,7 +595,7 @@ export const TOOL_DEFS = {
       properties: {
         task: { type: 'string', description: '自包含的任务描述' },
         agent: { type: 'string', enum: ['grok', 'claude', 'codex', 'dsh'] },
-        model: { type: 'string', description: '交互 CLI 的模型名' },
+        model: { type: 'string', description: '交互 CLI 模型名或简称。按可用列表解析，多个候选时请用户确认，不要自行改选。' },
         mode: { type: 'string', enum: ['auto', 'herdr', 'terminal'] },
         cwd: { type: 'string', description: '工作目录；默认用 AGENT_WORKSPACE，不要留空' },
         name: { type: 'string', description: 'agent 名字（小写字母开头，可含数字/-/_），默认 spawn-时分秒' },
@@ -898,7 +899,17 @@ export async function runTool(name, input, ctx = {}) {
   const def = TOOL_DEFS[name];
 
   try {
-    const args = input ?? {};
+    let args = input ?? {};
+    // Scheduled launches and proxy tool calls bypass the /new command.
+    // Resolve before approval so its preview names the actual model.
+    if (name === 'spawn_agent' && args.model) {
+      const { model, error } = await resolveModel(args.agent || config.spawn.agent, args.model, ctx.listModels);
+      if (error) return { ok: false, error };
+      if (ctx.approved && model !== args.model) {
+        return { ok: false, error: '审批时的模型已不可用，未启动。请重新选择模型并发起审批。' };
+      }
+      args = { ...args, model };
+    }
     const gateOn = ctx.approvalGate ?? config.agent.approvalGate;
     if (gateOn && !isBypassed(name, ctx) && needsApproval(def, args, ctx)) {
       const prepared = await def.prepareApproval?.(args, ctx);

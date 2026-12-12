@@ -175,6 +175,9 @@ export async function runCliAgent({ backend, prompt, cwd, sessionId, model, cfg 
   if (res.timedOut) throw new Error(`${backend} CLI 执行超时（${Math.round(timeoutMs / 1000)}s）`);
   if (res.code !== 0) {
     const detail = (res.stderr || res.stdout || '').trim().slice(-500);
+    if (backend === 'grok' && sessionId && /open in another grok process/i.test(detail)) {
+      throw new Error(`Grok 会话 ${sessionId.slice(0, 8)} 正被其他进程占用，指令未发送。请在原窗口继续，或退出该会话后重试。`);
+    }
     throw new Error(`${backend} CLI 退出异常(${res.code ?? res.signal})${detail ? `：${detail}` : ''}`);
   }
   const { isError, stopReason, ...parsed } = parsers[backend](res.stdout);

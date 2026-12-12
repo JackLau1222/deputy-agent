@@ -11,11 +11,13 @@ import { runTool } from '../src/tools.js';
 import { config } from '../src/config.js';
 
 test('[REQ-033] spawn tool forwards launcher flags before literal task and registers only after successful open', async () => {
-  const task = '--cmd', rows = [];
+  const task = '--cmd', rows = [], links = [];
   const opts = { agent: 'claude', mode: 'terminal', model: 'some model', task, cwd: '/tmp/fake' };
-  const launched = { ok: true, mode: 'terminal', paneId: 'terminal:1-name', agent: 'claude', name: 'name', cwd: opts.cwd };
+  const launched = { ok: true, mode: 'terminal', paneId: 'terminal:1-name', agent: 'claude', name: 'name', cwd: opts.cwd, sessionId: 'linked' };
   let success = false;
-  const ctx = { bypassApproval: ['spawn_agent'], chatId: 'chat', tasks: { create: (r) => { rows.push(r); return { id: 7 }; } },
+  const ctx = { bypassApproval: ['spawn_agent'], chatId: 'chat', tasks: {
+    create: (r) => { rows.push(r); return { id: 7 }; }, linkSession: (...args) => links.push(args),
+  },
     execSpawnScript: async (bin, [script, ...args]) => {
       assert.equal(bin, process.execPath); assert.ok(script.endsWith('/scripts/spawn-agent.mjs'));
       for (const [flag, expected] of [['--agent', 'claude'], ['--bin', config.cliAgents.claude.bin], ['--model', 'some model'],
@@ -31,6 +33,9 @@ test('[REQ-033] spawn tool forwards launcher flags before literal task and regis
   const res = await runTool('spawn_agent', opts, ctx);
   assert.equal(res.taskId, 7); assert.equal(res.mode, 'terminal');
   assert.equal(rows[0].paneId, launched.paneId); assert.equal(rows[0].task, task);
+  assert.deepEqual(links, [[7, { sessionId: launched.sessionId }]]);
+  ctx.tasks.linkSession = () => { throw Error('busy'); };
+  assert.equal((await runTool('spawn_agent', opts, ctx)).watching, true);
 });
 
 test('[REQ-033] /new long flags preserve -m in task; auto/herdr/terminal resolution', () => {
@@ -47,9 +52,12 @@ test('[REQ-033] /new long flags preserve -m in task; auto/herdr/terminal resolut
 test('[REQ-033] shell quoting and launcher preserve literal prompt, cwd, exit status and traps', (t) => {
   assert.equal(shellQuote("'; rm -rf ~; '"), "''\\''; rm -rf ~; '\\'''");
   const task = "-dash ' $(printf UNQUOTED) `printf UNQUOTED`\nsecond line";
+  const sessionId = 'c3612ccb-87c9-4ad9-bebe-8a8b19acd690';
   for (const agent of ['grok', 'claude', 'codex']) {
-    const cmd = buildInteractiveAgentCmd({ agent, task, bin: 'printf', model: "m'1" });
+    const cmd = buildInteractiveAgentCmd({ agent, task, bin: 'printf', model: "m'1", sessionId });
     assert.match(cmd, / -- '/);
+    if (agent === 'codex') assert.ok(!cmd.includes(sessionId));
+    else assert.ok(cmd.includes(` ${agent === 'claude' ? '--session-id' : '-s'} ${shellQuote(sessionId)} -- `));
     assert.ok(cmd.endsWith(shellQuote(task)));
   }
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "deputy 'spawn-"));
@@ -73,16 +81,29 @@ test('[REQ-033] shell quoting and launcher preserve literal prompt, cwd, exit st
 test('[REQ-033] terminal launch uses open argv; failed open does not leave a launcher or report success', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'deputy-window-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const opts = { dir, cwd: dir, agent: 'codex', task: '-example', name: 'good', model: 'm', terminalApp: 'Terminal' };
+  const opts = { dir, cwd: dir, agent: 'grok', task: '-example', name: 'good', model: 'm', terminalApp: 'Terminal' };
+  let meta;
   const result = launchTerminal({ ...opts, openImpl: (bin, argv) => {
     assert.equal(bin, 'open'); assert.deepEqual(argv.slice(0, 2), ['-a', 'Terminal']);
     assert.ok(fs.statSync(argv[2]).mode & 0o100);
+    const metaPath = argv[2].replace(/\.command$/, '.meta.json');
+    meta = JSON.parse(fs.readFileSync(metaPath));
+    assert.equal(fs.statSync(metaPath).mode & 0o777, 0o600);
+    assert.ok(fs.readFileSync(argv[2], 'utf8').includes(` -s '${meta.sessionId}' -- `));
     return { status: 0 };
   } });
   assert.match(result.paneId, /^terminal:[a-zA-Z0-9_-]+$/);
   assert.equal(result.mode, 'terminal');
+  assert.match(result.sessionId, /^[0-9a-f-]{36}$/);
+  assert.deepEqual(meta, { agent: 'grok', sessionId: result.sessionId, cwd: dir, createdAt: meta.createdAt });
+  assert.ok(Number.isFinite(meta.createdAt));
   assert.throws(() => launchTerminal({ ...opts, name: 'bad', openImpl: () => ({ status: 1, stderr: 'not found' }) }), /not found/);
-  assert.deepEqual(fs.readdirSync(dir), [path.basename(result.scriptPath)]);
+  const prefix = path.basename(result.scriptPath, '.command');
+  assert.deepEqual(fs.readdirSync(dir).sort(), [`${prefix}.command`, `${prefix}.meta.json`]);
+  for (const overrides of [{ agent: 'codex' }, { cmd: 'custom-command' }]) {
+    const r = launchTerminal({ ...opts, ...overrides, name: overrides.agent || 'custom', openImpl: () => ({ status: 0 }) });
+    assert.equal(r.sessionId, null);
+  }
 });
 
 /* ------------------------------ REQ-014 ------------------------------ */

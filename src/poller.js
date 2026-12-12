@@ -15,6 +15,12 @@ import { log } from './log.js';
 const LOOKBACK_MS = 10 * 60 * 1000;
 
 const seenKey = (chatId) => `poll:last_seen:${chatId}`;
+const modeKey = (chatId) => `poll:mode:${chatId}`;
+const chatModes = new Set(['p2p', 'group', 'topic']);
+
+export function rememberChatMode(db, { chatId, chatType }) {
+  if (chatId && chatModes.has(chatType)) db.setJson(modeKey(chatId), chatType);
+}
 
 export function toMessage(item) {
   return {
@@ -26,11 +32,13 @@ export function toMessage(item) {
     openId: item.sender?.id,
     senderType: item.sender?.sender_type,
     createTime: Number(item.create_time) || 0,
+    ...(item.parent_id ? { parentId: item.parent_id } : {}),
+    ...(item.root_id ? { rootId: item.root_id } : {}),
   };
 }
 
-async function pollChat(chatId, onMessage) {
-  const res = await getClient().im.message.list({
+export async function pollChat(chatId, onMessage, { client = getClient(), store: db = store } = {}) {
+  const res = await client.im.message.list({
     params: {
       container_id_type: 'chat',
       container_id: chatId,
@@ -44,10 +52,10 @@ async function pollChat(chatId, onMessage) {
     return;
   }
 
-  const items = res?.data?.items ?? [];
+  const items = (res?.data?.items ?? []).filter(item => item.chat_id === chatId && !item.deleted);
   if (!items.length) return;
 
-  let lastSeen = store.getJson(seenKey(chatId));
+  let lastSeen = db.getJson(seenKey(chatId));
   if (lastSeen == null) {
     // First run: don't replay history, but do catch anything recent.
     lastSeen = Date.now() - LOOKBACK_MS;
@@ -55,6 +63,20 @@ async function pollChat(chatId, onMessage) {
 
   const fresh = pickFreshMessages(items, lastSeen);
   if (!fresh.length) return; // nothing new → no agent run, no token spend
+
+  // im.message.list omits chat_type. Never infer a private chat from a
+  // sender ID or a notification destination. Leave the cursor intact if
+  // neither a previous WS event nor im.chat.get confirms the mode.
+  if (fresh.some(m => !m.chatType)) {
+    let mode = db.getJson(modeKey(chatId));
+    if (!chatModes.has(mode)) {
+      const meta = await client.im.chat.get({ path: { chat_id: chatId } });
+      mode = meta?.data?.chat_mode;
+      if (meta?.code || !chatModes.has(mode)) return;
+      rememberChatMode(db, { chatId, chatType: mode });
+    }
+    for (const msg of fresh) msg.chatType = mode;
+  }
 
   for (const msg of fresh) {
     try {
@@ -65,7 +87,7 @@ async function pollChat(chatId, onMessage) {
   }
 
   const newest = Math.max(...fresh.map((m) => m.createTime));
-  store.setJson(seenKey(chatId), Math.max(newest, lastSeen));
+  db.setJson(seenKey(chatId), Math.max(newest, lastSeen));
 }
 
 /** Messages from the user that are newer than `lastSeen`, oldest first. */
@@ -104,9 +126,10 @@ export function startPoller({
     if (running) return; // never overlap
     running = true;
     try {
-      for (const chatId of targets) await pollChat(chatId, onMessage);
-    } catch (err) {
-      log.warn('轮询异常:', err?.message ?? err);
+      for (const chatId of targets) {
+        try { await pollChat(chatId, onMessage); }
+        catch (err) { log.warn('轮询异常:', err?.message ?? err); }
+      }
     } finally {
       running = false;
     }

@@ -39,9 +39,22 @@
 | REQ-030 | 支持本地 `grok` CLI 作为对话后端（无需 `CVIAUTO_API_KEY`） | `AGENT_BACKEND=grok` 时 `assertConfig` 不要求 `CVIAUTO_API_KEY`；以 headless JSON 模式调用 `grok` 并按会话续接 `session_id`；解析回复正文、轮数与 token/cache 用量；进程超时或非零退出返回清晰错误 |
 | REQ-031 | `/agent` 按会话切换后端 | 私聊授权切换 llm、grok、claude、codex、custom；CLI 用 argv 数组调用，独立续接会话、归一化输出并提示不经过 deputy 的工具审批 |
 | REQ-032 | `/model` 按会话与后端选择或重置模型 | 支持模型列表、可选白名单、缺省回退；覆盖值传到 CLI 或网关及委派调用，不清空会话 |
-| REQ-033 | `/new` 支持 herdr 和 macOS 终端窗口 | 启动命令安全引用参数，终端脚本记录 pid 与退出状态；监督器无需 herdr 即可判定窗口会话结束、消失或超时 |
+| REQ-033 | `/new` 支持 herdr 和 macOS 终端窗口 | 启动命令安全引用参数，终端脚本记录会话信息、pid 与退出状态；监督器关联 Grok/Claude/Codex 会话（兼容旧窗口），按轮次结束记录保存并推送结论，窗口保留；提前关闭尽量附上部分转录，不误报完成，超时停止跟踪 |
 | REQ-034 | macOS 登录自启和服务恢复 | launchd plist 转义 XML，RunAtLoad、KeepAlive、AbandonProcessGroup 生效；日志在 Library/Logs，仅复制不含凭证的代理；更新通过 launchctl 重启 |
-| REQ-035 | 跨代理本机会话发现、状态查看、监听与远程下发指令 | 统一发现 `grok`（`~/.grok/active_sessions.json`）、`dsh` 与交互式 `claude`/`codex` 进程；支持 id 前缀 / 目录片段 / pid 解析；支持解析 grok Markdown、codex rollout 与 claude JSONL 转录；`/agents`、`/status`、`/watch`、`/send` 及工具可覆盖任意本机会话，不依赖 `herdr`/`dsh` |
+| REQ-035 | 跨代理本机会话发现、状态查看、监听与远程下发指令 | 统一发现 `grok`（`~/.grok/active_sessions.json`）、`dsh` 与交互式 `claude`/`codex` 进程；支持 id 前缀 / 目录片段 / pid 解析；支持解析 grok Markdown、codex rollout 与 claude JSONL 转录；发现、查看和订阅不依赖 Herdr；飞书 `/send`、引用回复及写入工具必须核对原窗口（REQ-038），无法核对时只读 |
+| REQ-036 | 飞书引用回复自动路由到原任务/会话，且支持 `#任务号` 直达 | 任务通知、监听通知、`/new`、`/task`、`/status`、`/send` 发出的飞书 `message_id` 绑定原会话；用户直接引用回复（`parent_id`/`root_id`）时自动在原会话续接并继续绑定新回复；`/send #任务号` 与 `/status #任务号` 无需手动查 session id |
+| REQ-037 | 续接指令只针对原会话 | Grok / Claude 会话被占用时不自动分叉或重试；返回不同会话 ID 时报告异常，`/send` 和引用回复均不切换任务或消息绑定 |
+| REQ-038 | Herdr 原窗口控制 | 以会话身份核对 pane、进程和 agent；只向原交互窗口提交，忙碌、阻塞、身份歧义或断线不得盲发；新建会话保留类型、模型、目录和可追踪身份 |
+| REQ-039 | Herdr 多代理任务跟踪 | 支持 Grok、Claude、Codex、dsh 本轮结论，临时无法读取 Herdr 不判退出，保留原任务和通知绑定 |
+| REQ-040 | 持久周期巡检 | 每个计划固定目标和会话，重启恢复，不重叠，错过周期合并，支持增删查、暂停恢复、异常告警和无变化静默 |
+| REQ-041 | 自然语言分发 | 识别中英文指定目标、追问、进度查询和新建意图；歧义时澄清，不把普通聊天或追问误派新任务 |
+| REQ-042 | 会话管理和飞书分发 | 持久会话名、订阅和轮次；引用优先、私聊授权、按会话串行，多入口共用投递逻辑，重启保留绑定，避免串话 |
+| REQ-043 | 进度和结果通知 | 全量或单会话订阅，按聊天推送限频进度、阻塞、异常、离线和每轮结论；去重、失败重试、可回复 |
+| REQ-044 | 异常恢复与隔离 | 未确认的投递不自动重放；可显式清理空闲会话的卡住状态并取消排队；旧轮次不能结束当前计划；某个窗口的通知异常不阻断其他计划 |
+| REQ-045 | 轮询引用与 WebSocket 一致 | 历史消息缺少会话类型时，只从已核实的会话元数据补全；无法确认时不消耗去重键或游标 |
+| REQ-046 | 排队期间二次核验 | 真正写入前发现目标转忙时保留队首与原始时限；未知投递结果不得自动重发 |
+| REQ-047 | Codex 延迟注册 | 已启动但未拿到会话 ID 的周期任务按原任务号持久等待，不能重复启动或凭目录猜测，身份确认后才允许后续下发 |
+| REQ-048 | Grok 原生轮次与正文精确关联 | 忽略 `usage:` 子任务计费行；按原生 turnId 定位已完成快照和最终助手正文，不依赖导出 Markdown 的第 N 个用户提示。支持系统触发、重复提问、跨轮补发；不得转发工具、推理或其他轮次内容；无法确认正文时不得报告空白成功 |
 
 ## 测试与需求的映射
 
@@ -75,6 +88,19 @@
 | REQ-030 | `tests/grok-cli.test.js` |
 | REQ-031 | `tests/cli-agents.test.js`, `tests/commands.test.js` |
 | REQ-032 | `tests/commands.test.js`, `tests/llm.test.js`, `tests/agent-loop.test.js` |
-| REQ-033 | `tests/spawn.test.js`, `tests/taskwatch.test.js` |
+| REQ-033 | `tests/spawn.test.js`, `tests/taskwatch.test.js`, `tests/sessions.test.js`, `tests/commands.test.js` |
 | REQ-034 | `tests/service.test.js` |
 | REQ-035 | `tests/sessions.test.js`, `tests/watcher.test.js`, `tests/commands.test.js` |
+| REQ-036 | `tests/reply-routing.test.js`, `tests/commands.test.js` |
+| REQ-037 | `tests/sessions.test.js`, `tests/cli-agents.test.js` |
+| REQ-038 | `tests/herdr-live.test.js` |
+| REQ-039 | `tests/taskwatch.test.js`, `tests/tasks.test.js` |
+| REQ-040 | `tests/recurring.test.js` |
+| REQ-041 | `tests/intent.test.js` |
+| REQ-042 | `tests/control.test.js` |
+| REQ-043 | `tests/control.test.js`, `tests/sessions.test.js` |
+| REQ-044 | `tests/control.test.js` |
+| REQ-045 | `tests/poller.test.js` |
+| REQ-046 | `tests/control.test.js` |
+| REQ-047 | `tests/recurring.test.js`, `tests/taskwatch.test.js` |
+| REQ-048 | `tests/grok-turns.test.js`, `tests/sessions.test.js`, `tests/control.test.js` |

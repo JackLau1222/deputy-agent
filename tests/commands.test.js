@@ -8,6 +8,7 @@ import { createTaskRegistry } from '../src/tasks.js';
 import { createOnceTaskRegistry } from '../src/once-tasks.js';
 import { createApprovalManager } from '../src/approvals.js';
 import { createCommandRouter } from '../src/commands.js';
+import { createControl } from '../src/control.js';
 import { config } from '../src/config.js';
 import { runTool } from '../src/tools.js';
 
@@ -20,12 +21,17 @@ function harness({ toolResult, isAdmin = () => false, ...deps } = {}) {
   const sent = [];
   const toolCalls = [];
 
+  const sendText = async (chatId, text) => {
+    sent.push({ chatId, text });
+    return ['m1'];
+  };
+  const control = createControl({ store, tasks, deliver: sendText,
+    discover: async () => ({ sessions: deps.getSessions?.() || [] }),
+    authorized: msg => msg.chatType === 'p2p',
+    summarize: deps.summarizeSessionFn, submit: deps.sendToSessionFn,
+  });
   const router = createCommandRouter({
-    store,
-    sendText: async (chatId, text) => {
-      sent.push({ chatId, text });
-      return ['m1'];
-    },
+    store, control, sendText,
     runTool: async (name, input, ctx) => {
       toolCalls.push({ name, input, ctx });
       return toolResult ?? { ok: true, executed: name };
@@ -43,7 +49,6 @@ function harness({ toolResult, isAdmin = () => false, ...deps } = {}) {
     isAdmin,
     listModels: async () => ['fake-model'],
     detectBackends: () => ({ grok: true }),
-    getSessions: () => [],
     ...deps,
   });
 
@@ -130,7 +135,7 @@ test('[REQ-033] /new terminal wording and model precedence; /agents includes tra
   assert.equal(h.toolCalls.at(-1).input.agent, 'codex');
   assert.equal(h.toolCalls.at(-1).input.model, undefined);
   assert.match(h.sent.at(-1).text, /新终端窗口启动 codex[\s\S]+任务 #99/);
-  assert.doesNotMatch(h.sent.at(-1).text, /结论/);
+  assert.match(h.sent.at(-1).text, /结论.*窗口保持打开.*\/tasks/);
   h.store.setJson(`chat:backend:${dm.chatId}`, 'codex');
   h.store.setJson(`chat:model:codex:${dm.chatId}`, 'codex-only');
   await h.router.dispatch(dm, '/new 任务');
@@ -149,6 +154,7 @@ test('[REQ-035] /agents /status /send 支持发现、查看并指挥任意本地
     sessionId: '2db2d573-84bb-4092-8671-b1b9957bfa8f',
     kind: 'grok',
     pid: 84582,
+    paneId: 'w1:p1', terminalId: 'test', status: 'idle',
     cwd: '/work/ffmpeg-webrtc',
     ageMin: 12,
   };
@@ -188,6 +194,58 @@ test('[REQ-035] /agents /status /send 支持发现、查看并指挥任意本地
   assert.equal(sentInstructions.length, 1);
   assert.equal(sentInstructions[0].instruction, 'run check');
   assert.match(h.sent.at(-1).text, /Done running check/);
+});
+
+/* ------------------------------ REQ-036 ------------------------------ */
+
+test('[REQ-036] /send #任务号 与 /status #任务号 直接按任务号路由并绑定回复消息 id', async (t) => {
+  const sentInstructions = [];
+  const h = harness({
+    getSessions: () => [{ sessionId: '5ed4c32b-1cdd-42cc-b145-9526bc1e5daa', kind: 'grok',
+      paneId: 'w1:p1', terminalId: 'test', status: 'idle', pid: 111 }],
+    summarizeSessionFn: (s) => ({
+      kind: s.kind,
+      lastEventLabel: '12-10 00:00',
+      turnCount: 1,
+      lastUserText: '调研 Thunderbird',
+      lastAssistantText: '可以做在 deputy-agent 里',
+      recentTools: [],
+    }),
+    sendToSessionFn: async (s, instruction) => {
+      sentInstructions.push({ id: s.sessionId, instruction });
+      return { ok: true, mode: 'resume', reply: '好的，先跑一段时间观察。' };
+    },
+  });
+  t.after(h.cleanup);
+
+  const savedAdmins = config.security.adminOpenIds;
+  t.after(() => { config.security.adminOpenIds = savedAdmins; });
+  config.security.adminOpenIds = [];
+
+  const created = h.tasks.create({
+    name: 'mail-research',
+    paneId: 'terminal:1-mail',
+    cwd: '/work/deputy-agent',
+    task: '调研 Thunderbird',
+    chatId: dm.chatId,
+  });
+  h.tasks.linkSession(created.id, { sessionId: '5ed4c32b-1cdd-42cc-b145-9526bc1e5daa' });
+  h.tasks.finish(created.id, { status: 'done' });
+
+  await h.router.dispatch(dm, `/task ${created.id}`);
+  assert.match(h.sent.at(-1).text, /会话 5ed4c32b/);
+  assert.match(h.sent.at(-1).text, new RegExp(`/send #${created.id}`));
+
+  await h.router.dispatch(dm, `/status #${created.id}`);
+  assert.match(h.sent.at(-1).text, /可以做在 deputy-agent 里/);
+
+  await h.router.dispatch(dm, `/send #${created.id} 可以，先跑一段时间`);
+  assert.equal(sentInstructions.length, 1);
+  assert.equal(sentInstructions[0].id, '5ed4c32b-1cdd-42cc-b145-9526bc1e5daa');
+  assert.equal(sentInstructions[0].instruction, '可以，先跑一段时间');
+  assert.match(h.sent.at(-1).text, /好的，先跑一段时间观察/);
+  // Harness sendText returns ['m1']; confirm it was bound for future Feishu replies.
+  assert.equal(h.store.getJson('reply:msg:m1')?.sessionId, '5ed4c32b-1cdd-42cc-b145-9526bc1e5daa');
 });
 
 test('[REQ-027] /remind /reminders /unremind 完整闭环', async () => {

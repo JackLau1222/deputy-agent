@@ -17,19 +17,32 @@ import { chatSettings, defaultModelFor, runCliAgent } from './cli-agents.js';
 import { startScheduler, stopScheduler } from './scheduler.js';
 import { buildDailyJiraReport } from './daily-report.js';
 import { createDailyReportJob } from './daily-job.js';
-import { startPoller } from './poller.js';
-import { startWatcher } from './watcher.js';
+import { startPoller, rememberChatMode } from './poller.js';
+import { createControl, canControl } from './control.js';
 import { runTool, tasks, onceTasks } from './tools.js';
 import { approvals } from './approvals.js';
-import { startTaskWatch } from './taskwatch.js';
+import { discoverLive, sendLive } from './live.js';
 import { startSelfEdit, confirmSelfEdit, headCommit } from './selfedit/run.js';
 import { createCommandRouter } from './commands.js';
+import { resolveReplySession } from './reply-routing.js';
 
 let mcp = {};
 let wsClient;
 const STARTED_AT = Date.now();
 
+const ownerChat = store.getJson('control:ownerChatId');
+const control = createControl({
+  store, tasks, discover: discoverLive, submit: sendLive, deliver: sendRichReply,
+  authorized: msg => canControl(msg, config.security, ownerChat),
+  spawn: (input, msg) => {
+    const { backend, model } = chatSettings(store, msg.chatId);
+    return runTool('spawn_agent', { ...input, mode: 'herdr', model: input.model || (input.agent === backend ? model : '') },
+      { ...msg, control, bypassApproval: ['spawn_agent'] });
+  },
+});
+
 const commands = createCommandRouter({
+  control,
   store,
   sendText,
   runTool,
@@ -65,6 +78,8 @@ function fromWsEvent(raw) {
     openId: sender?.sender_id?.open_id ?? sender?.sender_id,
     senderType: sender?.sender_type,
     createTime: Number(message.create_time) || 0,
+    ...(message.parent_id ? { parentId: message.parent_id } : {}),
+    ...(message.root_id ? { rootId: message.root_id } : {}),
   };
 }
 
@@ -134,6 +149,7 @@ async function respond(msg, text) {
         ctx: {
           chatId: msg.chatId,
           openId: msg.openId,
+          chatType: msg.chatType, control,
           mcp,
           sendText,
           workspace: config.workspace,
@@ -153,10 +169,11 @@ async function respond(msg, text) {
 
     store.appendMessage(msg.chatId, 'user', text);
     store.appendMessage(msg.chatId, 'assistant', reply);
-    await sendRichReply(msg.chatId, reply, {
+    const sentIds = await sendRichReply(msg.chatId, reply, {
       footer: result.steps > 1 ? footer : '',
       cardMessageId,
     });
+    control.bindChat(msg, sentIds);
     store.finishRun(runId, { status: result.truncated ? 'truncated' : 'ok', reply, ...result.usage });
     await reactSettle(msg.messageId, msg.reactionId, true);
 
@@ -182,18 +199,21 @@ async function handleIncoming(msg, source = 'ws') {
   if (!msg) return;
   if (msg.senderType === 'app') return; // never answer ourselves
 
-  const dedupeKey = msg.messageId || msg.eventId;
-  if (!store.markEvent(dedupeKey)) {
-    log.debug(`重复消息，忽略（${dedupeKey} via ${source}）`);
-    return;
-  }
-
+  if (!msg.chatId || !msg.chatType || !msg.openId) return;
   if (msg.chatType !== 'p2p' && !config.security.allowedChatIds.includes(msg.chatId)) {
     log.info(`非私聊且未授权，忽略 chat=${msg.chatId} type=${msg.chatType}`);
     return;
   }
   if (config.security.allowedOpenIds.length && !config.security.allowedOpenIds.includes(msg.openId)) {
     log.warn(`未授权用户 ${msg.openId}（chat=${msg.chatId}），已忽略`);
+    return;
+  }
+  if (source === 'ws') rememberChatMode(store, msg);
+  const authorized = control.authorized(msg);
+  if (source === 'poll' && !authorized) return;
+  const dedupeKey = msg.messageId || msg.eventId;
+  if (!store.markEvent(dedupeKey)) {
+    log.debug(`重复消息，忽略（${dedupeKey} via ${source}）`);
     return;
   }
 
@@ -203,6 +223,11 @@ async function handleIncoming(msg, source = 'ws') {
     return;
   }
 
+  if (!authorized) {
+    if (/^\/(?:whoami|id|help)$/i.test(text)) await commands.dispatch(msg, text);
+    else await sendText(msg.chatId, '⛔ 仅授权私聊可用，请用 /whoami 获取身份并在本机配置 ADMIN_OPEN_IDS。');
+    return;
+  }
   store.setJson('last_chat_id', msg.chatId);
   log.info(`收到消息[${source}] chat=${msg.chatId} open=${msg.openId} len=${text.length}`);
 
@@ -211,9 +236,15 @@ async function handleIncoming(msg, source = 'ws') {
 
   let handled;
   try {
-    handled = await commands.dispatch(msg, text);
+    // Quoted prose (including bare-word aliases) belongs to its original agent.
+    // Only explicit slash commands may override that binding.
+    const quoted = resolveReplySession(store, msg);
+    const main = /^\/chat\s+/i.test(text);
+    if (quoted && !text.startsWith('/')) handled = await control.route(msg, text);
+    else if (!main) handled = await commands.dispatch(msg, text) || await control.route(msg, text);
   } catch (err) {
     log.error('命令处理异常:', err?.stack ?? err);
+    await sendText(msg.chatId, '处理失败，请先检查 /status，避免重复发送指令。').catch(() => {});
     await reactSettle(msg.messageId, msg.reactionId, false);
     return;
   }
@@ -222,7 +253,7 @@ async function handleIncoming(msg, source = 'ws') {
     return;
   }
 
-  enqueue(msg.chatId, () => respond(msg, text)).catch((err) =>
+  enqueue(msg.chatId, () => respond(msg, text.replace(/^\/chat\s+/i, ''))).catch((err) =>
     log.error('队列任务异常:', err?.stack ?? err),
   );
 }
@@ -241,6 +272,7 @@ async function onWsEvent(raw) {
  * ------------------------------------------------------------------ */
 function knownChats() {
   return [
+    ownerChat,
     config.adminChatId,
     ...config.security.allowedChatIds,
     store.getJson('last_chat_id'),
@@ -263,8 +295,8 @@ function runRetentionPrune() {
 async function main() {
   assertConfig();
   log.info(`启动 deputy-agent，默认后端 ${config.backend}，模型 ${defaultModelFor(config.backend) || 'CLI 默认模型'} @ ${config.workspace}`);
-  if (!config.security.allowedOpenIds.length) {
-    log.warn('ALLOWED_OPEN_IDS 未配置：当前会接受任意私聊用户。建议补上白名单。');
+  if (!config.security.adminOpenIds.length && !ownerChat) {
+    log.warn('未配置控制权限，仅提供 /whoami 和 /help。请配置 ADMIN_OPEN_IDS。');
   }
 
   // A boot that never marked itself healthy is the real crash signal; ordinary
@@ -314,28 +346,12 @@ async function main() {
     },
   });
 
-  startWatcher({
-    notify: async (text) => {
-      const target = config.adminChatId || store.getJson('last_chat_id');
-      if (!target) {
-        log.warn('没有可投递的会话，跳过会话通知');
-        return;
-      }
-      await sendText(target, text);
-    },
-  });
-
-  startTaskWatch({
-    tasks,
-    notify: async (chatId, text) => {
-      const target = chatId || config.adminChatId || store.getJson('last_chat_id');
-      if (!target) {
-        log.warn('没有可投递的会话，跳过任务通知');
-        return;
-      }
-      await sendText(target, text);
-    },
-  });
+  control.migrate(ownerChat);
+  const observe = () => control.tick({ runTimers: false });
+  const runTimers = () => control.schedules.tick().catch(err => log.warn('周期巡检异常:', err.message));
+  setInterval(observe, 5000).unref();
+  setInterval(runTimers, 5000).unref();
+  void observe().then(runTimers);
 
   store.markBootHealthy(bootId);
   log.info(`deputy-agent 就绪（boot #${bootId}）`);

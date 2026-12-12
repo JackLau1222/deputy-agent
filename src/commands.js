@@ -1,13 +1,6 @@
 import { config } from './config.js';
 import { log } from './log.js';
-import {
-  listAllSessions,
-  sessionLabel,
-  resolveSession,
-  summarizeSession,
-  sendToSession,
-} from './sessions.js';
-import { addWatch, removeWatch, watchedSessions } from './watcher.js';
+import { bindMessageSession } from './reply-routing.js';
 import { parseSpawnArgs, SPAWN_USAGE } from './spawn-command.js';
 import { formatDuration, shortenPath } from './tasks.js';
 import { formatLocalDateTime, parseLocalDateTime } from './once-tasks.js';
@@ -52,6 +45,7 @@ function approvalReason(id, verdict) {
 export function createCommandRouter(deps) {
   const {
     store,
+    control,
     sendText,
     runTool,
     tasks,
@@ -64,13 +58,14 @@ export function createCommandRouter(deps) {
     getWsHealthy = () => false,
     listModels = listGrokModels,
     detectBackends = detectInstalledBackends,
-    getSessions = listAllSessions,
-    resolveSessionFn = (ref) => resolveSession(ref, getSessions()),
-    summarizeSessionFn = summarizeSession,
-    sendToSessionFn = sendToSession,
     isAdmin = (msg) => config.security.adminOpenIds.includes(msg.openId),
     startedAt = Date.now(),
   } = deps;
+
+  const managed = (name, help, aliases = [], options = {}) => ({
+    name, aliases, help: name + ' ' + help, ...options,
+    run: ({ msg, args, text }) => control.command(msg, name, args, text),
+  });
 
   const catalog = [
     {
@@ -124,103 +119,17 @@ export function createCommandRouter(deps) {
         return sendText(msg.chatId, `已设置 ${backend} 会话模型：${name}`);
       },
     },
-    {
-      name: '/agents',
-      aliases: ['会话', 'agents'],
-      exact: true,
-      help: '/agents —— 列出本机正在跑的所有 agent 会话（grok / dsh / claude / codex）与后台任务',
-      async run({ msg }) {
-        const sessions = getSessions();
-        const running = tasks.running();
-        const lines = [`正在运行：${sessions.length} 个本地会话，${running.length} 个后台任务。`];
-        for (const s of sessions) lines.push(`· ${sessionLabel(s)}`);
-        for (const t of running) lines.push(`· #${t.id} ${t.name} · ${t.pane_id} · ${shortenPath(t.cwd)}`);
-        if (sessions.length) lines.push('', '查看：`/status <id或目录>` · 监听：`/watch <id或目录>` · 下指令：`/send <id或目录> <内容>`');
-        if (running.length) lines.push('任务详情：`/task <id>`');
-        await sendText(msg.chatId, lines.join('\n'));
-      },
-    },
-    {
-      name: '/status',
-      aliases: ['/inspect'],
-      help: '/status <id或目录> —— 查看某个本地 agent 会话最近进展与回复',
-      async run({ msg, args }) {
-        const ref = args.join(' ').trim();
-        if (!ref) {
-          await sendText(msg.chatId, '用法：`/status <会话 id 前缀、目录片段或 pid>`（先发 `/agents` 看列表）');
-          return;
-        }
-        const found = resolveSessionFn(ref);
-        if (found.error) {
-          const cands = (found.sessions ?? []).map(sessionLabel);
-          await sendText(msg.chatId, cands.length ? `${found.error}\n\n${cands.join('\n')}` : found.error);
-          return;
-        }
-        const s = found.session;
-        const sum = summarizeSessionFn(s);
-        if (sum.error) {
-          await sendText(msg.chatId, `⚠️ 无法读取 ${sessionLabel(s)}：${sum.error}`);
-          return;
-        }
-        const clipText = (t, n = 700) => (t && t.length > n ? `${t.slice(0, n)}…` : t || '（无）');
-        const lines = [
-          `会话：${sessionLabel(s)}`,
-          `最近活动：${sum.lastEventLabel || '-'}${sum.turnCount ? ` · 已完成 ${sum.turnCount} 轮` : ''}`,
-          '',
-          `最近指令：${clipText(sum.lastUserText, 300)}`,
-          '',
-          `最近回复：${clipText(sum.lastAssistantText, 900)}`,
-        ];
-        if (sum.recentTools?.length) {
-          lines.push('', `最近工具：${sum.recentTools.map((t) => t.name).join(', ')}`);
-        }
-        await sendText(msg.chatId, lines.join('\n'));
-      },
-    },
-    {
-      name: '/send',
-      aliases: [],
-      help: '/send <id或目录> <指令> —— 给某个正在运行的本地 agent 会话下发后续指令',
-      async run({ msg, args }) {
-        const restricted = config.security.adminOpenIds.length > 0;
-        if (msg.chatType !== 'p2p' || (restricted && !(await isAdmin(msg)))) {
-          await sendText(msg.chatId, '⛔ 远程下发指令仅允许在私聊中使用；配置了 ADMIN_OPEN_IDS 时需要管理员权限。');
-          return;
-        }
-        const ref = (args[0] || '').trim();
-        const instruction = args.slice(1).join(' ').trim();
-        if (!ref || !instruction) {
-          await sendText(msg.chatId, '用法：`/send <id前缀|目录片段|pid> <要下发的指令>`');
-          return;
-        }
-        const found = resolveSessionFn(ref);
-        if (found.error) {
-          const cands = (found.sessions ?? []).map(sessionLabel);
-          await sendText(msg.chatId, cands.length ? `${found.error}\n\n${cands.join('\n')}` : found.error);
-          return;
-        }
-        const s = found.session;
-        if ((s.kind || 'dsh') !== 'dsh') {
-          await sendText(msg.chatId, `好的，正在向 ${sessionLabel(s)} 续接执行指令…`);
-        }
-        try {
-          const res = await sendToSessionFn(s, instruction);
-          if (!res?.ok) {
-            await sendText(msg.chatId, `❌ 下发失败：${res?.error ?? '未知错误'}`);
-            return;
-          }
-          if (res.mode === 'resume') {
-            const reply = String(res.reply || '').trim() || '（该会话没有返回文本）';
-            await sendText(msg.chatId, `✅ [${s.kind}] ${s.sessionId.slice(0, 8)} 已执行：\n\n${reply.slice(0, 2800)}`);
-          } else {
-            try { addWatch(s); } catch { /* best effort */ }
-            await sendText(msg.chatId, `✅ 已写入 ${sessionLabel(s)} 并自动开启监听。`);
-          }
-        } catch (err) {
-          await sendText(msg.chatId, `❌ 下发异常：${err?.message ?? err}`);
-        }
-      },
-    },
+    managed('/agents', '—— 查看本机 agent、Herdr 窗口、状态和订阅', ['会话', 'agents'], { exact: true }),
+    managed('/status', '<会话> —— 查看状态、最近指令和答复', ['/inspect']),
+    managed('/history', '<会话> —— 最近指令、回复和已观察到的结论'),
+    managed('/name', '<会话> <名称> —— 给原窗口起一个固定名字'),
+    managed('/send', '<名字、ID 或 #任务号> <指令> —— 发送到原窗口'),
+    managed('/recover', '<会话> --confirm —— 核对空闲窗口后解除卡住的投递，并取消排队'),
+    managed('/watch', '<会话|all> —— 订阅进度、阻塞、异常和每轮结论', ['盯'], { bareArgs: args => args.length > 0 }),
+    managed('/unwatch', '<会话|all> —— 取消监听', ['别盯'], { bareArgs: args => args.length > 0 }),
+    managed('/schedule', 'add --name 名称 --every 30m [--target 会话] 内容 · list · remove 名称'),
+    managed('/pause', '<计划名> —— 暂停巡检'),
+    managed('/resume', '<计划名> —— 恢复巡检'),
     {
       name: '/new',
       aliases: ['新开'],
@@ -240,12 +149,15 @@ export function createCommandRouter(deps) {
 
         // Fire and forget: spawn_agent is async so it never blocks the event loop or queue.
         runTool('spawn_agent', { ...parsed, agent, ...(spawnModel ? { model: spawnModel } : {}), cwd: parsed.cwd || config.workspace }, {
-          chatId: msg.chatId, openId: msg.openId, bypassApproval: ['spawn_agent'],
+          chatId: msg.chatId, openId: msg.openId, chatType: msg.chatType, control, bypassApproval: ['spawn_agent'],
         })
           .then(async (res) => {
             if (res?.ok && res.mode === 'terminal') {
-              await sendText(msg.chatId, [`✅ 已在新终端窗口启动 ${res.agent}：${res.name}`, `目录 ${res.cwd}`,
-                res.taskId ? `任务 #${res.taskId} · 跟踪到交互会话退出或窗口关闭；查看 /tasks。` : '未能登记任务，无法跟踪窗口。'].join('\n'));
+              const sentIds = await sendText(msg.chatId, [`✅ 已在新终端窗口启动 ${res.agent}：${res.name}`, `目录 ${res.cwd}`,
+                res.taskId ? `任务 #${res.taskId}${res.sessionId ? ` · 会话 ${String(res.sessionId).slice(0, 8)}` : ''} · 跑完我会把结论推给你；窗口保持打开方便继续交互，中途看进度发 \`/tasks\`。` : '未能登记任务，无法跟踪窗口。'].join('\n'));
+              if (res.sessionId) {
+                bindMessageSession(store, sentIds, { chatId: msg.chatId, sessionId: res.sessionId, kind: res.agent, cwd: res.cwd, taskId: res.taskId, name: res.name });
+              }
             } else if (res?.ok && res.taskId) {
               const lines = [
                 `✅ 已起好：${res.name}`,
@@ -254,7 +166,8 @@ export function createCommandRouter(deps) {
                 '',
                 '跑完我会把结论推给你；中途看进度发 `/tasks`。',
               ];
-              await sendText(msg.chatId, lines.join('\n'));
+              const sentIds = await sendText(msg.chatId, lines.join('\n'));
+              bindMessageSession(store, sentIds, { ...res, kind: res.agent, chatId: msg.chatId });
             } else if (res?.ok) {
               await sendText(
                 msg.chatId,
@@ -275,7 +188,7 @@ export function createCommandRouter(deps) {
       aliases: [],
       help: '/tasks —— 看派出去的后台任务',
       async run({ msg }) {
-        const rows = tasks.recent(10);
+        const rows = tasks.recent(100).filter(t => !t.chat_id || t.chat_id === msg.chatId).slice(0, 10);
         if (!rows.length) {
           await sendText(msg.chatId, '还没有派过后台任务。用 `/new <任务>` 或让我 spawn 一个。');
           return;
@@ -296,21 +209,24 @@ export function createCommandRouter(deps) {
       aliases: [],
       help: '/task <id> —— 看某个任务的详情与结论',
       async run({ msg, args }) {
-        const id = Number(args[0]);
+        const id = Number(args[0]?.replace(/^#/, ''));
         const t = Number.isInteger(id) ? tasks.get(id) : null;
-        if (!t) {
+        if (!t || (t.chat_id && t.chat_id !== msg.chatId)) {
           await sendText(msg.chatId, '用法：`/task <id>`（id 从 `/tasks` 里看）');
           return;
         }
         const lines = [
           `任务 #${t.id} · ${t.name ?? ''}`,
           `状态 ${t.status} · ${formatDuration(Date.now() - Number(t.created_at))}`,
-          `pane ${t.pane_id ?? '?'} · 目录 ${shortenPath(t.cwd)}`,
+          `pane ${t.pane_id ?? '?'} · 目录 ${shortenPath(t.cwd)}${t.session_id ? ` · 会话 ${String(t.session_id).slice(0, 8)}` : ''}`,
           '',
           `原任务：${String(t.task ?? '').slice(0, 500)}`,
         ];
         if (t.result) lines.push('', `结论：${String(t.result).slice(0, 1200)}`);
-        await sendText(msg.chatId, lines.join('\n'));
+        if (t.session_id) lines.push('', `续接指令：\`/send #${t.id} <内容>\` 或直接「回复」本消息`);
+        const sentIds = await sendText(msg.chatId, lines.join('\n'));
+        bindMessageSession(store, sentIds, { chatId: msg.chatId, sessionId: t.session_id,
+          kind: tasks.getMeta?.(t.id)?.kind, cwd: t.cwd, taskId: t.id, name: t.name });
       },
     },
     {
@@ -428,6 +344,8 @@ export function createCommandRouter(deps) {
           result = await runTool(rec.tool, rec.input, {
             chatId: msg.chatId,
             openId: msg.openId,
+            chatType: msg.chatType,
+            control,
             mcp: getMcp(),
             sendText,
             workspace: config.workspace,
@@ -442,10 +360,14 @@ export function createCommandRouter(deps) {
           await sendText(msg.chatId, `⚠️ 审批 #${rec.id} 已批准，但执行失败：${String(result?.error || result?.text || preview).slice(0, 1200)}`);
           return;
         }
-        await sendText(
+        const sentIds = await sendText(
           msg.chatId,
           `✅ 已执行审批 #${rec.id}：${rec.summary}\n\n结果：\n${preview.slice(0, 1200)}`,
         );
+        if (rec.tool === 'agent_send' || rec.tool === 'spawn_agent') {
+          bindMessageSession(store, sentIds, { ...result, kind: result.agent || result.session?.kind,
+            chatId: msg.chatId, sessionId: result.sessionId || result.session?.fullId });
+        }
       },
     },
     {
@@ -571,70 +493,6 @@ export function createCommandRouter(deps) {
       },
     },
     {
-      name: '/watch',
-      aliases: ['盯'],
-      bareArgs: (args) => args.length > 0,
-      help: '/watch <目录名> —— 盯住某个会话，它跑完一轮就推消息给你',
-      async run({ msg, args }) {
-        const ref = args.join(' ').trim();
-        if (!ref) {
-          const ids = watchedSessions();
-          if (!ids.length) {
-            await sendText(msg.chatId, '目前没有盯任何会话。\n用法：`/watch herdr` 或 `/watch VQC0901`');
-            return;
-          }
-          const live = new Map(getSessions().map((s) => [s.sessionId, s]));
-          const lines = [`正在盯 ${ids.length} 个会话：`, ''];
-          for (const id of ids) {
-            const s = live.get(id);
-            lines.push(s ? `· ${sessionLabel(s)}` : `· ${id.slice(0, 8)}（已不在运行）`);
-          }
-          lines.push('', '取消：`/unwatch <同上的目录名或 id 前缀>`');
-          await sendText(msg.chatId, lines.join('\n'));
-          return;
-        }
-        const found = resolveSessionFn(ref);
-        if (found.error) {
-          const cands = (found.sessions ?? []).map(sessionLabel);
-          await sendText(msg.chatId, cands.length ? `${found.error}\n\n${cands.join('\n')}` : found.error);
-          return;
-        }
-        addWatch(found.session);
-        await sendText(
-          msg.chatId,
-          `已盯住：${sessionLabel(found.session)}\n它每跑完一轮我就给你推一条消息。`,
-        );
-      },
-    },
-    {
-      name: '/unwatch',
-      aliases: ['别盯'],
-      bareArgs: (args) => args.length > 0,
-      help: '/unwatch <目录名或id> —— 取消监听',
-      async run({ msg, args }) {
-        const ref = args.join(' ').trim();
-        if (!ref) {
-          await sendText(msg.chatId, '用法：`/unwatch <会话目录名或 id 前缀>`');
-          return;
-        }
-        const found = resolveSessionFn(ref);
-        if (!found.error) {
-          removeWatch(found.session.sessionId);
-          await sendText(msg.chatId, `已取消监听：${sessionLabel(found.session)}`);
-          return;
-        }
-        const q = ref.toLowerCase();
-        const watchedMatch = watchedSessions().filter((id) => id.toLowerCase().startsWith(q));
-        if (watchedMatch.length === 1) {
-          removeWatch(watchedMatch[0]);
-          await sendText(msg.chatId, `已取消监听：${watchedMatch[0].slice(0, 8)}`);
-          return;
-        }
-        const cands = (found.sessions ?? []).map(sessionLabel);
-        await sendText(msg.chatId, cands.length ? `${found.error}\n\n${cands.join('\n')}` : found.error);
-      },
-    },
-    {
       name: '/report',
       aliases: ['日报'],
       exact: true,
@@ -690,8 +548,8 @@ export function createCommandRouter(deps) {
           `· 飞书长连接：${getWsHealthy() ? '✅ connected' : '⚠️ degraded'} · 卡片模式：${config.feishuUi.cardsEnabled ? '开' : '关'}`,
           `· 写操作审批闸门：${config.agent.approvalGate ? '开' : '关'}`,
           `· 后台任务运行中：${tasks.running().length} · 待触发提醒：${onceTasks.pending(100, reminderScope(msg)).length}`,
-          ...(!config.security.allowedOpenIds.length ? ['· ⚠️ ALLOWED_OPEN_IDS 未配置，私聊用户未受限'] : []),
-          ...(!config.schedule.enabled ? ['· ⚠️ SCHEDULE_ENABLED=0，定时投递已禁用'] : []),
+          ...(!config.security.allowedOpenIds.length ? ['· ALLOWED_OPEN_IDS 未配置，本机控制仅限管理员或绑定的私聊'] : []),
+          ...(!config.schedule.enabled ? ['· ⚠️ SCHEDULE_ENABLED=0，定时投递已禁用（日报和提醒，不影响 /schedule）'] : []),
           '· MCP 服务：',
           ...(mcpLines.length ? mcpLines : ['  - （无）']),
         ];
@@ -726,10 +584,10 @@ export function createCommandRouter(deps) {
       async run({ msg }) {
         const lines = [
           '我支持这些用法：',
-          '· 直接说需求，例如「查一下我未解决的 Jira 问题」「明天 16:00 提醒我开会」',
+          '· 回复进度或结论即可继续原会话，/chat <内容> 直接问主助手',
           ...catalog.filter((c) => c.name !== '/help').map((c) => `· ${c.help}`),
           '',
-          `定时巡检：每天 ${config.schedule.jiraDailyTime} 自动推 Jira 日报`,
+          config.schedule.enabled ? `每天 ${config.schedule.jiraDailyTime} 自动推 Jira 日报` : '日报和提醒未启用，不影响 /schedule 巡检。',
         ];
         await sendText(msg.chatId, lines.join('\n'));
       },
@@ -753,6 +611,10 @@ export function createCommandRouter(deps) {
       if (!cmd) return false;
       const args = parts.slice(1);
       if (args.length && (cmd.exact || (!head.startsWith('/') && !cmd.bareArgs?.(args)))) return false;
+      if (control && !control.authorized(msg) && !['/whoami', '/help', '/approve', '/reject'].includes(cmd.name)) {
+        await sendText(msg.chatId, '⛔ 仅允许在私聊中由授权用户管理本机 agent。');
+        return true;
+      }
       await cmd.run({ msg, text: trimmed, args });
       return true;
     },

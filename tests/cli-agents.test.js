@@ -33,6 +33,26 @@ test('[REQ-031] builders keep dash-prefixed prompts and custom substitutions as 
   assert.throws(() => buildCustomArgs({ argsTemplate: [5] }), /AGENT_CUSTOM_ARGS_JSON/);
 });
 
+test('[REQ-037] legacy fork options cannot change Grok or Claude resume arguments', () => {
+  for (const build of [buildGrokArgs, buildClaudeArgs]) {
+    assert.deepEqual(build({ ...turn, forkSession: true }), build(turn));
+  }
+});
+
+test('[REQ-037] Grok lock errors explain non-delivery without suggesting a fork', async () => {
+  await assert.rejects(runCliAgent({
+    backend: 'grok', ...turn,
+    cfg: { cliAgents: { grok: { bin: '/fake/grok' } } },
+    runImpl: async () => ({
+      code: 1, stderr: "session 's' is open in another grok process (pid 123). Add --fork-session to branch off a copy instead.",
+    }),
+  }), (err) => {
+    assert.match(err.message, /占用.*未发送/);
+    assert.doesNotMatch(err.message, /fork/);
+    return true;
+  });
+});
+
 test('[REQ-031] Claude JSON, Codex JSONL and plain/JSON custom output normalize consistently', () => {
   const parsed = parseClaudeOutput('log\n{"result":"hello","session_id":"abc","num_turns":2,"subtype":"success","usage":{"input_tokens":1,"output_tokens":2,"cache_read_input_tokens":3,"cache_creation_input_tokens":4}}');
   assert.deepEqual(parsed, { text: 'hello', sessionId: 'abc', steps: 2, stopReason: 'success', isError: false,

@@ -10,10 +10,8 @@ import {
   listAllSessions,
   resolveSession,
   summarizeSession,
-  sendToSession,
   sessionLabel,
 } from './sessions.js';
-import { addWatch } from './watcher.js';
 import { store } from './store.js';
 import { createTaskRegistry, shortenPath, formatDuration } from './tasks.js';
 import { createOnceTaskRegistry, formatLocalDateTime } from './once-tasks.js';
@@ -489,8 +487,8 @@ export const TOOL_DEFS = {
     description:
       '列出本机当前正在运行的所有本地 agent 会话（grok / dsh / claude / codex，含工作目录、运行时长、pid）。用户问"哪些 agent 在跑""几个任务"时用它。',
     input_schema: { type: 'object', properties: {}, required: [] },
-    async run() {
-      const sessions = listAllSessions();
+    async run(_input, ctx) {
+      const sessions = ctx.control ? (await ctx.control.snapshot()).sessions : listAllSessions();
       if (!sessions.length) return { sessions: [], note: '当前没有正在运行的本地 agent 会话' };
       return {
         count: sessions.length,
@@ -498,6 +496,7 @@ export const TOOL_DEFS = {
           id: s.sessionId.slice(0, 8),
           fullId: s.sessionId,
           kind: s.kind,
+          paneId: s.paneId, status: s.status, name: s.name, taskId: s.taskId,
           cwd: s.cwd,
           pid: s.pid,
           ageMin: s.ageMin,
@@ -519,8 +518,8 @@ export const TOOL_DEFS = {
       },
       required: ['session'],
     },
-    async run(input) {
-      const found = resolveSession(input.session);
+    async run(input, ctx) {
+      const found = ctx.control ? await ctx.control.resolve(input.session, ctx) : resolveSession(input.session);
       if (found.error) return { error: found.error, candidates: (found.sessions ?? []).map(sessionLabel) };
       const s = found.session;
       const sum = summarizeSession(s);
@@ -552,8 +551,8 @@ export const TOOL_DEFS = {
       },
       required: ['session', 'instruction'],
     },
-    prepareApproval(input) {
-      const found = resolveSession(input.session);
+    async prepareApproval(input, ctx) {
+      const found = ctx.control ? await ctx.control.resolve(input.session, ctx) : resolveSession(input.session);
       if (found.error) return { error: found.error };
       const s = found.session;
       return {
@@ -561,29 +560,26 @@ export const TOOL_DEFS = {
           session: s.sessionId,
           instruction: input.instruction,
           submit: input.submit,
-          _target: { cwd: s.cwd, kind: s.kind, label: sessionLabel(s) },
+          _target: { cwd: s.cwd, kind: s.kind, label: sessionLabel(s), pid: s.pid, terminalId: s.terminalId },
         },
       };
     },
-    async run(input) {
-      const found = input._target
-        ? { session: listAllSessions().find((s) => s.sessionId === input.session) }
-        : resolveSession(input.session);
-      if (found.error) return { error: found.error, candidates: (found.sessions ?? []).map(sessionLabel) };
-      const s = found.session;
-      if (!s) return { ok: false, error: '审批中的目标会话已经结束，请重新发起' };
-      const res = await sendToSession(s, input.instruction, { submit: input.submit !== false });
-      log.info(`下发指示 → [${s.kind}] ${s.sessionId.slice(0, 8)} (${s.cwd}): ${input.instruction.slice(0, 120)}`);
-      let watching = false;
-      if (res.ok && (s.kind || 'dsh') === 'dsh') {
-        try {
-          addWatch(s);
-          watching = true;
-        } catch (err) {
-          log.warn('自动监听会话失败:', err?.message ?? err);
+    async run(input, ctx) {
+      if (ctx.control) {
+        const found = await ctx.control.resolve(input.session, ctx);
+        const s = found.session;
+        if (found.error || s?.offline || (input._target && (s.sessionId !== input.session ||
+            s.kind !== input._target.kind || s.pid !== input._target.pid || s.terminalId !== input._target.terminalId))) {
+          return { ok: false, error: found.error || '审批中的目标窗口已结束或改变，请重新发起' };
         }
+        const res = await ctx.control.send(s, input.instruction, ctx, { submit: input.submit !== false });
+        return { ...res, watching: !!res.ok && input.submit !== false,
+          session: { fullId: s.sessionId, kind: s.kind, cwd: s.cwd } };
       }
-      return { ...res, watching, session: { id: s.sessionId.slice(0, 8), kind: s.kind, cwd: s.cwd } };
+      if (input._target && !listAllSessions().some(s => s.sessionId === input.session)) {
+        return { ok: false, error: '审批中的目标会话已经结束，请重新发起' };
+      }
+      return { ok: false, error: '会话管理器未启动，未发送' };
     },
   },
 
@@ -592,7 +588,7 @@ export const TOOL_DEFS = {
     name: 'spawn_agent',
     mutating: true,
     description:
-      '在 herdr 或本机 macOS 终端窗口启动独立 agent。任务必须自包含。herdr 跟踪任务完成，终端模式只跟踪窗口会话退出。',
+      '在 herdr 或本机 macOS 终端窗口启动独立 agent。任务必须自包含。两种模式都会跟踪任务轮次，完成后自动推送结论；终端窗口保留供继续交互。',
     input_schema: {
       type: 'object',
       properties: {
@@ -608,6 +604,7 @@ export const TOOL_DEFS = {
       required: ['task'],
     },
     async run(input, ctx) {
+      if (ctx.control && !ctx.control.authorized(ctx)) return { ok: false, error: '未授权的会话' };
       const script = path.join(config.root, 'scripts', 'spawn-agent.mjs');
       // Never let herdr pick the directory: an empty cwd lands the agent in
       // whatever pane happened to be focused when the bot ran.
@@ -644,9 +641,10 @@ export const TOOL_DEFS = {
       }
       if (!parsed?.ok) return parsed ?? { ok: false, error: '启动脚本没有返回 ok' };
 
+      const registry = ctx.tasks ?? tasks;
       let task;
       try {
-        task = (ctx.tasks ?? tasks).create({
+        task = registry.create({
           name: parsed.name, paneId: parsed.paneId, tabId: parsed.tabId ?? null, cwd: parsed.cwd || cwd,
           task: String(input.task), artifact: input.artifact ? String(input.artifact) : null, chatId: ctx.chatId ?? null,
         });
@@ -654,8 +652,14 @@ export const TOOL_DEFS = {
         log.error(`已启动 ${parsed.paneId}，但无法登记后台任务：${e.message}`);
         return { ...parsed, watching: false, warning: '未能登记任务，无法跟踪状态' };
       }
+      if (parsed.sessionId) {
+        try { registry.linkSession?.(task.id, { sessionId: parsed.sessionId }); }
+        catch (e) { log.warn(`任务 #${task.id} 关联会话失败，监督器将重试：${e.message}`); }
+      }
+      const result = { ...parsed, cwd: parsed.cwd || cwd, taskId: task.id, watching: true };
+      ctx.control?.register(result, ctx);
       log.info(`spawn_agent → ${parsed.paneId} (${parsed.cwd || cwd}) 任务 #${task.id}`);
-      return { ...parsed, cwd: parsed.cwd || cwd, taskId: task.id, watching: true };
+      return result;
     },
   },
 

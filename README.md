@@ -1,17 +1,13 @@
 # deputy-agent
 
-飞书私聊机器人 → 自研 agent 循环 → 多 agent 委派 → 主动定时推送。
+通过飞书私聊管理本机交互式 agent。直接回复任务通知，意见会送到原来的 Herdr 窗口；独立任务才用 `/new`。普通聊天、Jira、日报和一次性提醒继续使用各自的后端。
 
 ```
-飞书用户 ──私聊──> 飞书开放平台 ──长连接(WebSocket)──> src/index.js
-                                                        │ 去重 / 白名单 / 按会话串行
-                                                        ▼
-                                              proxy agent（总控）
-                                    ┌───────────────┼───────────────┐
-                                 jira            code          reporter
-                          (mcp-atlassian)   (bash/文件)    (整理成报告)
-                                                        │
-                                              回复 ──> 飞书；定时任务 ──> 主动推送
+飞书 WS / 轮询 → 去重、私聊授权 → 指令 / 引用 / 自然语言分发
+                                  ├─ 原会话队列 → Herdr prompt / dsh socket
+                                  ├─ 新任务 → Herdr tab 或 macOS Terminal
+                                  └─ 主聊天 → 本地 CLI 或 proxy（jira、code、reporter）
+周期计划 → 原会话队列       原生转录 → 进度、阻塞、结论 → 飞书可回复通知
 ```
 
 ## 运行前提
@@ -22,7 +18,7 @@
    - 事件与回调 → 订阅方式选 **「使用长连接接收事件」**
    - 订阅事件 **`im.message.receive_v1`**
    - 发布版本
-2. **上游 MCP 服务**（本机 systemd）：
+2. **上游 MCP 服务**（仅相关集成需要，管理本机 CLI 无需启动）：
    - `lark-mcp` → `http://127.0.0.1:3001/mcp`
    - `mcp-atlassian` → `http://127.0.0.1:3002/mcp`
 3. **对话后端**：`llm` 使用 Anthropic Messages 网关（`CVIAUTO_API_KEY` 可从 `~/.dsh/.credentials.yaml` 兜底读取）；本地 CLI 后端则需要相应的可执行文件和登录凭证，不需要网关密钥。
@@ -37,7 +33,7 @@ $EDITOR ~/.config/deputy-agent/deputy-agent.env
 
 `LARK_APP_ID` / `LARK_APP_SECRET` 会自动从 `~/.config/lark-mcp/lark-mcp.env` 兜底读取。
 
-`AGENT_BACKEND` 可选 `llm`（默认）、`grok`、`claude`、`codex`、`custom`。各 CLI 后端直接使用本机权限，不经过 deputy 的工具审批闸门。建议配置 `ALLOWED_OPEN_IDS` 和 `ADMIN_OPEN_IDS`。自定义后端使用 `AGENT_CUSTOM_BIN` 和 `AGENT_CUSTOM_ARGS_JSON`（字符串数组，逐项替换 `{prompt}`、`{cwd}`、`{model}`、`{session}`，不经过 shell）。
+`AGENT_BACKEND` 可选 `llm`（默认）、`grok`、`claude`、`codex`、`custom`。各 CLI 后端直接使用本机权限，不经过 deputy 的工具审批闸门。首次部署先发 `/whoami`，将自己的 open_id 写入 `ADMIN_OPEN_IDS` 后重启。未设置时沿用 `ALLOWED_OPEN_IDS`；两者均未配置时仅本机预先绑定的私聊可管理（SQLite 的 `control:ownerChatId`），不会自动信任最近发消息的人。`ADMIN_CHAT_ID` 只设置通知目的地。自定义后端使用 `AGENT_CUSTOM_BIN` 和 `AGENT_CUSTOM_ARGS_JSON`（字符串数组，逐项替换 `{prompt}`、`{cwd}`、`{model}`、`{session}`，不经过 shell）。
 
 在私聊中发 `/agent` 查看后端和可用性，`/agent codex` 切换；配置了管理员时仅管理员能切换。`/model` 查看模型，`/model <模型名>` 设置，`/model reset` 恢复默认。设置按会话和后端隔离，不会丢失 CLI 会话。`MODEL_CHOICES` 可设置模型白名单；未设置时，Grok 尝试列出本地模型。`/reset` 则清空对话及各 CLI 续接记录。
 
@@ -76,33 +72,51 @@ journalctl --user -u deputy-agent -f
 | 通道 | 前提 | 延迟 | 备注 |
 |---|---|---|---|
 | 长连接（主） | 开放平台「事件与回调 → 订阅方式 → 使用长连接接收事件」+ 订阅 `im.message.receive_v1` + 发布版本 | ~1s | 能自动发现新会话 |
-| 轮询（兜底） | 只需 `im:message` 读权限（已有） | ≤5s | 只能轮询已知 chat_id |
+| 轮询（兜底） | 需另行授予历史消息读取权限 | ≤5s | 只能轮询已知 chat_id |
 
 两者都往同一条 `handleIncoming` 里灌，按 `message_id` 去重，**同时开着不会重复回复**。
+历史消息缺少会话类型时，轮询会使用长连接已核实的类型或 `im.chat.get` 返回的 `chat_mode`。无法确认时不派发，也不抢占消息去重键或推进游标。
 长连接配好后轮询可以留着不动（几乎无成本），也可以 `POLL_ENABLED=0` 关掉。
 
-## 远程查看 / 指挥本机 agent
+## 从飞书管理本机 agent
 
-人不在电脑旁时，可以直接在飞书里看本机正在跑的所有 agent 会话（`grok`、`dsh`、`claude`、`codex`），并查看进度、监听或下发后续指令。
+```text
+/agents
+/name w1:p1 thunderbird
+/watch thunderbird
+/status thunderbird
+/send thunderbird 再检查一下内存占用，补上回归测试
+/history thunderbird
+```
 
-| 能力 | 实现来源 |
-|---|---|
-| 会话发现 | `~/.grok/active_sessions.json`（Grok Build）、`~/.dsh-tui/inject/servers.json`（dsh）、交互式 `claude` / `codex` 进程 + `tasks` 后台任务 |
-| 读进度 | `grok export <sessionId>`、dsh 多帧 zstd 转录、Claude / Codex JSONL 转录 |
-| 下指令 | dsh 走 Unix socket 注入；`grok` / `claude` / `codex` 走 `-r` / `resume` 续接会话 |
+- `/agents` 同时发现手动打开的会话和 Deputy 创建的任务。名字、原生 ID 前缀、pane、PID、目录片段或 `#任务号` 均可定位。多个候选时请指定完整 ID。`/name` 仅设置 Deputy 别名，不重命名窗口。
+- **直接回复**启动回执、进度、结果或状态，就会续接对应的会话。先查父消息，再查根消息。明确的斜杠命令优先。手动输入与飞书输入都出现在同一个 TUI；引用不明、已离线或身份变化时不会另开后台进程。
+- 不引用时，可说「让 thunderbird 检查日志」或「#7 再跑测试」。中英文规则只在目标明确，或有且仅有一个近期通知会话（30 分钟内）且是明确追问时自动转发。歧义时询问；新任务用 `/new` 确认。普通聊天仍走主后端，`/chat 内容` 可明确指定主聊天。
+- `/watch all` 订阅当前和后续可识别会话。`/watch` 列出订阅，`/unwatch <会话>` 单独排除，`/unwatch all` 取消主动订阅。新任务和发过指令的会话自动跟踪。已派发的任务仍会收尾。请仅在自己的私聊中订阅，结论可能包含项目内容。
+- 正在工作时，后续指令按会话排队（最多 10 条，30 分钟过期）。投递前再核对原生 ID、终端和 PID。遇到权限确认或阻塞时会提示去原窗口处理，不会擅自确认。重新登录或关窗后，需在 Herdr 中手动恢复原会话，例如 `grok -r <完整会话ID>`。
+- 未确认的投递不会自动重发。若转录缺失导致等待无法结束，先检查原窗口，使用 `/recover <会话>` 查看提示；`/recover <会话> --confirm` 仅在身份仍匹配、窗口空闲且首轮任务已结束时解除等待并取消未发送的排队指令。
+- Grok 通过活跃进程表关联，dsh 使用原生 socket，Claude / Codex 使用固定 ID、Herdr 集成或唯一可写转录等证据。仅凭目录不能授权写入。无法确认身份、只有终端进程或不支持输入的窗口只读。其他 CLI 的转录支持取决于具体适配器。
 
-用法：
+### 周期巡检（独立于日报和提醒）
 
-- `/agents` —— 列出本机所有在跑的会话与后台任务（不走大模型，秒回）
-- `/status <id或目录>` —— 查看指定会话最近一次用户指令、助手回复与工具活动
-- `/watch <id或目录>` / `/unwatch <id或目录>` —— 监听任意本机会话，每轮完成后推送摘要
-- `/send <id或目录> <指令>` —— 直接向指定会话下发后续指令
+```text
+/schedule add --name mail-check --every 30m --target thunderbird 检查最近变化，无变化只回复 NO_CHANGE
+/schedule add --name ci-watch --every 1h --agent grok 检查项目构建结果，无变化只回复 NO_CHANGE
+/schedule list
+/pause mail-check
+/resume mail-check
+/schedule remove mail-check
+```
 
-会话用 **id 前缀**（`2db2d573`）、**工作目录片段**（`deputy-agent`、`ffmpeg-webrtc`）或 **pid** 指代；片段匹配到多个会列出候选让你选。
+指定 `--target` 时从下一个周期开始；否则立即创建一个 Herdr 会话并派发首轮。间隔为正整数加 m、h、d。计划固定在原会话，重启后恢复；错过多次只补一次，不与上一轮重叠。相同结果和明确的 `NO_CHANGE` 静默，失败、长时间未完成或离线时告警。暂停或删除不终止已经运行的工作。`SCHEDULE_ENABLED=0` 只禁用 Jira 日报和一次性提醒。全天运行需要机器保持唤醒、已登录，Herdr 和目标 CLI 可用。
+
+Codex 首次接收指令后才可能创建转录。此时 `/schedule list` 会显示等待原任务确认会话，计划不会重复启动。若首轮结束仍无法核实原窗口，计划暂停，请核对 `/task <任务号>`。
 
 ## 启动独立 agent：herdr 或 macOS 终端
 
-飞书 `/new --agent claude --model <模型> <任务>` 可覆盖启动代理和模型。不指定时沿用对话的 Grok/Claude/Codex，否则用 `SPAWN_AGENT`；不把网关模型传给 CLI。`SPAWN_MODE=auto` 优先 herdr，无 herdr 的 macOS 使用新终端窗口，也可明确设为 `terminal` 或 `herdr`。`SPAWN_TERMINAL_APP` 默认 `Terminal`。终端模式仅跟踪交互进程/窗口退出，不会在每轮回复后推送结论；`/agents` 和 `/tasks` 可查看运行状态。
+飞书 `/new --agent claude --model <模型> <任务>` 可覆盖启动代理和模型。不指定时沿用对话的 Grok/Claude/Codex，否则用 `SPAWN_AGENT`；不把网关模型传给 CLI。`SPAWN_MODE=auto` 优先 herdr，无 herdr 的 macOS 使用新终端窗口，也可明确设为 `terminal` 或 `herdr`。`SPAWN_TERMINAL_APP` 默认 `Terminal`。
+
+终端模式会关联 Grok、Claude 或 Codex 会话。派发的这一轮结束后，飞书会收到助手的结论，不必先关闭窗口；你可以留在原窗口继续交互。如果提前关窗，监督器会报告退出情况，并尽量附上已写入转录的部分回复。用 `/agents` 或 `/tasks` 查看状态。
 
 ```bash
 node scripts/spawn-agent.mjs "把 docs/design 补上 platform 层说明"
@@ -110,38 +124,17 @@ node scripts/spawn-agent.mjs "跑一遍构建" --cwd ~/Workspace/herdr --split
 node scripts/spawn-agent.mjs "..." --name build-check --wait   # 等它跑完并打印尾部输出
 ```
 
-链路（实测 herdr 0.9.5 + dsh-tui）：
-
-```
-tab create / pane split → pane run <pane> "dsh dsh-tui" → 等 herdr 识别出 agent
-→ agent rename → pane run <pane> "<task>"
-```
-
-**为什么不直接用 `herdr agent start/prompt`**：`agent start --kind` 的取值里没有 `dsh-tui`；而 `agent prompt` 对非 `agent start` 拉起的 agent 会报 `not an active named agent`。所以走 pane 层原语绕开 agent 生命周期授权。
-
-起一个 agent 大约 20 秒（要等 dsh TUI 起来并被 herdr 识别），所以是"投递后立即返回"的异步模型。
-
-**`--cwd` 必填**（或设 `AGENT_WORKSPACE`）。以前留空时 herdr 会拿"当前聚焦 pane"的目录，
-于是 bot 派出去的 agent 会掉进一个不相干的 checkout 里——现在这种情况直接报错。
+Herdr 模式在新 tab 或分屏内启动交互 CLI，等原窗口就绪后再提交任务。Grok、Claude 固定会话 ID；dsh 走原生注入。`--cwd` 或 `AGENT_WORKSPACE` 指定工作目录。私聊的 `/new` 不等待整轮结束。
 
 ### 后台任务：派出去，跑完主动汇报
 
-`spawn_agent` 成功后会写一条 `tasks` 记录，`src/taskwatch.js` 每 10 秒扫一遍：
+每 5 秒共享一次发现快照，跟踪首轮任务和后续订阅。使用 Grok 主轮次记录、dsh turn/end、Claude end_turn、Codex task_complete 确认结论，不能把窗口空闲当作已完成。进度限频，阻塞和离线单独上报。Herdr 暂时不可用不会直接判成关窗。首轮任务有跟踪时限，长期计划本身没有这个时限。通知和游标记录在 SQLite 中，失败后重试。
 
-```
-pane 还活着？  ── 否 ──→ gone（用转录兜底，能读到就给正文）
-   │
-   ├─ 转录里有晚于派发时间的 turn/end？ ── 是 ──→ done，取这一轮最后的助手正文
-   ├─ herdr completion_seq 前进且已 idle？ ─ 是 ──→ done
-   └─ 都没等到，超过 2 小时 ─────────────→ timeout
-```
-
-pane → pid → dsh 会话的对应关系只解析一次并落库（`herdr pane process-info` 拿 pid，
-`servers.json` 用它换 sessionId），所以 agent 退出后依然能按会话读到转录。
+Grok 的 `usage:` 子任务计费记录不代表主会话结束。有 `turnId` 和原生 `session.sqlite` 时，只读查找对应已完成快照，校验消息哈希后仅提取最终助手正文。旧版本缺少原生记录时才使用 Markdown 导出。原生格式属于 Grok 内部实现；若升级后无法核对正文，等待写入最多 60 秒后发出警告，不把其他轮次的内容当作本轮回复。
 
 飞书里：
 
-- `/new <任务>` —— 新开 agent；herdr 跟踪轮次完成，终端模式跟踪会话退出
+- `/new <任务>` —— 新开 agent；herdr 和终端模式都会在任务轮次完成时推送结论
 - `/tasks` —— 看所有后台任务
 - `/task <id>` —— 看某个任务的原任务与结论
 
@@ -206,7 +199,7 @@ node scripts/once.mjs run --dry-run # 打印「本应发送什么」，不调飞
 
 | 指令 | 作用 |
 |---|---|
-| `/agents` | 列出本机正在运行的 dsh 会话及后台任务 |
+| `/agents` | 列出本机 agent 会话及后台任务 |
 | `/agent`、`/model` | 查看或切换当前会话的后端和模型 |
 | `/report` | 立刻生成一次 Jira 日报，不等定时 |
 | `/reset` | 清空本会话上下文 |
@@ -227,6 +220,11 @@ src/
   feishu.js       长连接接入、消息分片发送
   store.js        sqlite：事件去重 / 会话历史 / kv / 运行记录
   queue.js        按会话串行队列
+  control.js      目标解析、指令队列、消息分发与授权
+  intent.js       中英文自然语言分发规则
+  live.js         Herdr 活跃身份核验、原窗口投递
+  monitor.js      订阅、进度、轮次游标和通知
+  recurring.js    持久周期巡检
   scheduler.js    每日定时触发
   once-tasks.js   一次性定时任务（本地时间解析 / 落库 / 抢占发送）
   daily-report.js Jira 快照 diff + 生成日报
@@ -246,7 +244,7 @@ src/
 - **覆盖闸门**：`scripts/check-req-coverage.mjs` 校验「需求 ↔ 测试」双向完整，缺任一边直接退出码 1。
 
 ```bash
-npm test            # 93 个用例
+npm test            # 全部 Node 测试
 npm run check:req   # 需求↔测试双向覆盖
 npm run verify      # 两者都跑（提交前建议）
 ```
@@ -256,7 +254,7 @@ npm run verify      # 两者都跑（提交前建议）
 ## 设计要点
 
 - **去重**：飞书事件可能重投，`event_id` 落 sqlite 唯一索引，重复直接丢弃。
-- **串行**：同一 chat 严格按序处理，避免「确认」指令和上一个写操作抢跑。
+- **串行**：主聊天按 chat 排队；交互操作按目标会话排队，不等其他 agent 完成。
 - **委派**：子 agent 看不到主对话，`delegate` 的任务描述必须自包含（prompt 里已强制）。
 - **写操作**：改 Jira / 改文件必须先向用户说明并等确认（prompt 约束）。
 - **收到即贴表情**：不另发消息，直接在你那条消息上贴 `OnIt`（处理中），完成后换成 `DONE`；失败则只移除。表情是 best-effort，发送失败不影响回复。

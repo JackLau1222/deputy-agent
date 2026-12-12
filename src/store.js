@@ -140,7 +140,6 @@ export function createStore(dbPath, historyLimit = () => config.agent.historyMes
 
   const stmts = {
     seenInsert: db.prepare('INSERT OR IGNORE INTO seen_events (event_id, ts) VALUES (?, ?)'),
-    seenGet: db.prepare('SELECT 1 AS hit FROM seen_events WHERE event_id = ?'),
     msgInsert: db.prepare('INSERT INTO messages (chat_id, role, content, ts) VALUES (?, ?, ?, ?)'),
     msgRecent: db.prepare(
       'SELECT role, content, ts FROM messages WHERE chat_id = ? ORDER BY id DESC LIMIT ?',
@@ -272,10 +271,7 @@ export function createStore(dbPath, historyLimit = () => config.agent.historyMes
     /** Returns true the first time an event id is seen; false on redelivery. */
     markEvent(eventId) {
       if (!eventId) return true;
-      const hit = stmts.seenGet.get(eventId);
-      if (hit) return false;
-      stmts.seenInsert.run(eventId, Date.now());
-      return true;
+      return stmts.seenInsert.run(eventId, Date.now()).changes === 1;
     },
 
     appendMessage(chatId, role, content) {

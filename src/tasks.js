@@ -40,10 +40,10 @@ export function formatDuration(ms) {
  * Order matters:
  *  1. a turn ended after we handed the task over → done (the transcript is the
  *     source of truth, and it survives the agent exiting)
- *  2. the pane is gone → gone
+ *  2. a successful listing confirms the pane is gone → gone
  *  3. running past the deadline → timeout
  *  4. herdr says "working" → running
- *  5. herdr says idle and its completion counter moved → done
+ *  5. only for legacy tasks without a session, idle + counter advanced → done
  *
  * Rule 5 is what catches a task that finishes between two polls without a
  * usable transcript: `completion_seq` only ever moves forward.
@@ -52,15 +52,17 @@ export function decideTaskState({
   task,
   agent,
   turnEnd = null,
+  liveError = null,
+  allowSequence = !task?.session_id && !task?._kind,
   now = Date.now(),
   timeoutMs = DEFAULT_TASK_TIMEOUT_MS,
 }) {
-  const created = Number(task?.created_at) || 0;
+  const created = Number(task?._startedAt ?? task?.created_at) || 0;
 
-  if (turnEnd && (Number(turnEnd.time) || 0) >= created) return TASK_DONE;
-  if (!agent) return TASK_GONE;
+  if (turnEnd && Number(turnEnd.time) >= created) return TASK_DONE;
+  if (!agent && !liveError) return TASK_GONE;
   if (now - created > timeoutMs) return TASK_TIMEOUT;
-  if (agent.status === 'working') return TASK_RUNNING;
+  if (liveError || !allowSequence || agent.status !== 'idle') return TASK_RUNNING;
 
   const baseline = task?.baseline_seq;
   if (baseline != null && Number(agent.completionSeq) > Number(baseline)) return TASK_DONE;
@@ -80,22 +82,27 @@ function unwrap(reply, max = 1200) {
  * The header answers "what happened"; the body is the agent's own conclusion,
  * so a report written in another pane still arrives intact.
  */
-export function buildTaskNotice(task, { state, reason = 'completed', reply = '', artifactPath = null } = {}) {
+export function buildTaskNotice(task, { state, reason = 'completed', reply = '', artifactPath = null, endedAt = null } = {}) {
   const id = task?.id ?? '?';
   const name = task?.name || `task-${id}`;
   const dir = shortenPath(task?.cwd) || '(未知目录)';
-  const took = task?.created_at ? formatDuration(Date.now() - Number(task.created_at)) : '';
+  const startedAt = task?._startedAt ?? task?.created_at;
+  const took = startedAt ? formatDuration((endedAt ?? Date.now()) - Number(startedAt)) : '';
 
   if (state === TASK_DONE) {
     const odd = reason !== 'completed';
-    const head = odd ? `⚠️ 任务 #${id} 结束（${reason}）` : `✅ 任务 #${id} 完成`;
+    const head = reason === 'reply-unavailable' ? `⚠️ 任务 #${id} 已结束，但未能读取本轮回复正文`
+      : odd ? `⚠️ 任务 #${id} 结束（${reason}）` : `✅ 任务 #${id} 完成`;
+    const shortSession = task?.session_id ? `会话 ${String(task.session_id).slice(0, 8)}` : '';
     const lines = [
       `${head} · ${name}`,
-      [`用时 ${took || '?'}`, `目录 ${dir}`].filter(Boolean).join(' · '),
+      [`用时 ${took || '?'}`, `目录 ${dir}`, shortSession].filter(Boolean).join(' · '),
     ];
     if (artifactPath) lines.push(`产物 ${artifactPath}`);
-    if (reply) lines.push('', unwrap(reply));
+    if (reply) lines.push('', String(reply).trim());
+    else if (reason === 'reply-unavailable') lines.push('', `请查看原窗口或发送 /status #${id}，无需重复下发任务。`);
     else lines.push('', '（这一轮没有可见的文字回复）');
+    if (shortSession) lines.push('', '↳ 直接「回复」本消息即可继续在该会话中追问');
     return lines.join('\n');
   }
 
@@ -137,8 +144,11 @@ export function statArtifact(file) {
  * Thin CRUD wrapper over the `tasks` table so callers never touch SQL.
  */
 export function createTaskRegistry(store, { timeoutMs = DEFAULT_TASK_TIMEOUT_MS } = {}) {
+  const getMeta = (id) => store.getJson(`task:meta:${id}`);
+  const updateMeta = (id, fields) => store.setJson(`task:meta:${id}`, { ...getMeta(id), ...fields });
   return {
     timeoutMs,
+    getMeta, updateMeta,
 
     create({ name, paneId, tabId = null, cwd = '', task, artifact = null, chatId = null }) {
       const id = store.createTask({ name, paneId, tabId, cwd, task, artifact, chatId });
@@ -161,15 +171,18 @@ export function createTaskRegistry(store, { timeoutMs = DEFAULT_TASK_TIMEOUT_MS 
       return store.unnotifiedTasks();
     },
 
-    linkSession(id, { sessionId, baselineSeq = null }) {
+    linkSession(id, { sessionId, baselineSeq = null, kind }) {
       store.linkTaskSession(id, { sessionId, baselineSeq });
+      if (kind) updateMeta(id, { kind });
     },
 
     setBaseline(id, baselineSeq) {
       store.setTaskBaseline(id, baselineSeq);
     },
 
-    finish(id, { status, result = null, reason = null }) {
+    finish(id, { status, result = null, reason = null, kind, endedAt }) {
+      // Preserve the turn's identity and timestamp for retries after a restart.
+      if (kind || endedAt != null) updateMeta(id, { ...(kind && { kind }), ...(endedAt != null && { endedAt }) });
       store.finishTask(id, { status, result, reason });
     },
 

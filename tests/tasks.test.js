@@ -94,6 +94,13 @@ test('[REQ-020] 没记基线时 idle 不能误判为完成', () => {
   assert.equal(state, TASK_RUNNING);
 });
 
+test('[REQ-039] only unlinked idle agents may use the legacy counter fallback', () => {
+  const agent = { status: 'idle', completionSeq: 5 };
+  const now = baseTask.created_at + 100;
+  assert.equal(decideTaskState({ task: { ...baseTask, session_id: 'pinned' }, agent, now }), TASK_RUNNING);
+  assert.equal(decideTaskState({ task: baseTask, agent: { ...agent, status: 'unknown' }, now }), TASK_RUNNING);
+});
+
 test('[REQ-020] 完成通知带任务号、名字、产物与正文', () => {
   const text = buildTaskNotice(baseTask, {
     state: TASK_DONE,

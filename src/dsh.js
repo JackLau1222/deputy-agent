@@ -114,7 +114,7 @@ export function readTailEvents(sessionId, opts = {}) {
 }
 
 /** Same as {@link readTailEvents} but takes an explicit transcript path. */
-export function readTailFromFile(file, { frames = 16, maxBytes = MAX_READ_BYTES } = {}) {
+export function readTailFromFile(file, { frames = 16, maxBytes = MAX_READ_BYTES, replaySince } = {}) {
 
   let buf;
   try {
@@ -138,16 +138,22 @@ export function readTailFromFile(file, { frames = 16, maxBytes = MAX_READ_BYTES 
   for (let i = 0; (i = buf.indexOf(ZSTD_MAGIC, i)) !== -1; i += 4) offsets.push(i);
   if (!offsets.length) return { error: '转录文件不含合法 zstd 帧' };
 
-  const from = Math.max(0, offsets.length - frames);
+  // In replay mode the cursor, not the normal frame budget, determines
+  // how far back to look. Read backwards and restore transcript order.
+  const from = replaySince == null ? Math.max(0, offsets.length - frames) : 0;
   const events = [];
-  for (let k = from; k < offsets.length; k += 1) {
+  for (let k = offsets.length - 1; k >= from; k--) {
     const end = k + 1 < offsets.length ? offsets[k + 1] : buf.length;
     try {
       const text = zlib.zstdDecompressSync(buf.subarray(offsets[k], end)).toString('utf8');
-      for (const line of text.split('\n')) {
+      for (const line of text.split('\n').reverse()) {
         if (!line.trim()) continue;
         try {
-          events.push(JSON.parse(line));
+          const ev = JSON.parse(line);
+          if (replaySince != null && ev.type === 'turn/end' && Number(ev.time) < replaySince) {
+            return { file, events: events.reverse() };
+          }
+          events.push(ev);
         } catch {
           /* skip malformed line */
         }
@@ -156,7 +162,7 @@ export function readTailFromFile(file, { frames = 16, maxBytes = MAX_READ_BYTES 
       /* a frame we cannot decode (or a false-positive magic) — skip */
     }
   }
-  return { file, events };
+  return { file, events: events.reverse() };
 }
 
 function textOfContent(content) {
@@ -170,8 +176,8 @@ function textOfContent(content) {
 }
 
 /** Condense a session's recent activity into something worth reading on a phone. */
-export function summarizeSession(sessionId, { frames = 24 } = {}) {
-  const { events, file, error } = readTailEvents(sessionId, { frames });
+export function summarizeSession(sessionId, { frames = 24, file: transcript } = {}) {
+  const { events, file, error } = readTailEvents(sessionId, { frames, file: transcript });
   if (error) return { error };
 
   const out = {
@@ -184,16 +190,23 @@ export function summarizeSession(sessionId, { frames = 24 } = {}) {
     runningJob: null,
   };
 
+  let working = false, turn;
   for (const ev of events) {
     const t = Number(ev?.time) || null;
     if (t) out.lastEventAt = t;
 
+    if (ev.type === 'user/message' || ev.type === 'turn/start' || ev.type === 'turn/end') {
+      working = ev.type !== 'turn/end';
+      turn = ev.data?.turn;
+      delete out.currentProgress;
+    }
     if (ev.type === 'user/message') {
       const txt = textOfContent(ev.data?.message?.content ?? ev.data?.content);
       if (txt) out.lastUserText = txt;
     } else if (ev.type === 'assistant/message') {
       const txt = textOfContent(ev.data?.message?.content);
       if (txt) out.lastAssistantText = txt;
+      if (txt && working && (turn == null || ev.data?.turn === turn)) out.currentProgress = txt;
     } else if (ev.type === 'tool/call') {
       out.recentTools.push({
         name: ev.data?.name ?? '?',
@@ -227,26 +240,30 @@ export function summarizeSession(sessionId, { frames = 24 } = {}) {
  *
  * @returns {{turnEnd: object|null, reply: string, events: object[]}}
  */
-export function readCompletion(sessionId, { sinceMs = 0, frames = 64, maxBytes = 4 * 1024 * 1024 } = {}) {
-  const { events, error } = readTailEvents(sessionId, { frames, maxBytes });
+export function readCompletion(sessionId, {
+  sinceMs = 0, first = false, file, frames = 64, maxBytes = first === true ? MAX_READ_BYTES : 4 * 1024 * 1024,
+} = {}) {
+  const { events, error } = readTailEvents(sessionId, { frames, maxBytes, file, replaySince: first === true ? sinceMs : null });
   if (error) return { error, turnEnd: null, reply: '', events: [] };
 
   const ordered = [...events].sort((a, b) => (Number(a.seq) || 0) - (Number(b.seq) || 0));
-  const turnEnd = [...ordered]
-    .reverse()
-    .find((e) => e.type === 'turn/end' && (Number(e.time) || 0) >= sinceMs);
+  let turnEnd = null;
+  for (const ev of ordered) {
+    if (ev.type !== 'turn/end' || !(Number(ev.time) >= sinceMs)) continue;
+    if (!turnEnd || first !== true || Number(ev.time) < Number(turnEnd.time)) turnEnd = ev;
+  }
   if (!turnEnd) return { turnEnd: null, reply: '', events: ordered };
 
   const turn = turnEnd.data?.turn;
-  const reply = [...ordered]
-    .filter((e) => (Number(e.seq) || 0) <= (Number(turnEnd.seq) || 0))
-    .filter((e) => (turn == null ? true : e.data?.turn === turn))
-    .reverse()
-    .filter((e) => e.type === 'assistant/message')
-    .map((e) => textOfContent(e.data?.message?.content))
-    .find((t) => t);
-
-  return { turnEnd, reply: reply ?? '', events: ordered };
+  let reply = '';
+  for (let i = ordered.indexOf(turnEnd) - 1; i >= 0; i--) {
+    const ev = ordered[i];
+    if (turn == null && ev.type === 'turn/end') break;
+    if (ev.type !== 'assistant/message' || (turn != null && ev.data?.turn !== turn)) continue;
+    reply = textOfContent(ev.data?.message?.content);
+    if (reply) break;
+  }
+  return { turnEnd, reply, events: ordered };
 }
 
 /** Locate a live session by the pid that owns it (herdr pane → servers.json). */

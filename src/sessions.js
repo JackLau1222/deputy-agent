@@ -3,17 +3,21 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import { config } from './config.js';
 import {
   listSessions as listDshSessions,
   summarizeSession as summarizeDshSession,
+  readCompletion as readDshCompletion,
   injectPrompt as injectDshPrompt,
 } from './dsh.js';
 import { runCliAgent } from './cli-agents.js';
+import { readGrokTurn } from './grok-turns.js';
 
 const HOME = os.homedir();
 const GROK_HOME = process.env.GROK_HOME || path.join(HOME, '.grok');
 const GROK_ACTIVE_SESSIONS = path.join(GROK_HOME, 'active_sessions.json');
+export const GROK_SESSIONS_DIR = path.join(GROK_HOME, 'agent-host', 'sessions');
 const CLAUDE_PROJECTS_DIR = path.join(HOME, '.claude', 'projects');
 const CODEX_SESSIONS_DIR = path.join(HOME, '.codex', 'sessions');
 
@@ -67,6 +71,32 @@ export function listGrokSessions({
     });
   }
   return [...byId.values()].sort((a, b) => b.startedAt - a.startedAt);
+}
+
+/** Include the Terminal launcher itself and every process below it. */
+export function findDescendantPids(rootPid, { runSync = spawnSync } = {}) {
+  const pids = [rootPid];
+  try {
+    const res = runSync('ps', ['-ax', '-o', 'pid=,ppid='], { encoding: 'utf8', timeout: 3000 });
+    if (res.error || res.status !== 0) return pids;
+    const children = new Map();
+    for (const line of res.stdout.split('\n')) {
+      const m = line.trim().match(/^(\d+)\s+(\d+)$/);
+      if (!m) continue;
+      const pid = Number(m[1]), parent = Number(m[2]);
+      if (!children.has(parent)) children.set(parent, []);
+      children.get(parent).push(pid);
+    }
+    const seen = new Set(pids);
+    for (const parent of pids) {
+      for (const pid of children.get(parent) ?? []) {
+        if (seen.has(pid)) continue;
+        pids.push(pid);
+        seen.add(pid);
+      }
+    }
+  } catch { /* The wrapper PID is still usable if ps is unavailable. */ }
+  return pids;
 }
 
 function parseElapsedSeconds(etime) {
@@ -162,11 +192,30 @@ function findLatestCodexRollouts(sessionsDir = CODEX_SESSIONS_DIR, maxFiles = 20
   return results.sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, maxFiles);
 }
 
-function matchCodexSessionForCwd(cwd, sessionsDir = CODEX_SESSIONS_DIR) {
+// A rollout's session_meta line can exceed 8 KiB (embedded instructions).
+// Read the first complete line without loading a potentially large transcript.
+function rolloutHead(file) {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const chunks = [];
+    for (;;) {
+      const buf = Buffer.allocUnsafe(8192);
+      const n = fs.readSync(fd, buf);
+      chunks.push(buf.subarray(0, n));
+      if (n < buf.length || chunks.at(-1).includes(10)) break;
+    }
+    return Buffer.concat(chunks).toString('utf8');
+  } finally { fs.closeSync(fd); }
+}
+
+function matchCodexSessionForCwd(cwd, sessionsDir = CODEX_SESSIONS_DIR, { sinceMs = 0 } = {}) {
   if (!cwd) return null;
-  for (const item of findLatestCodexRollouts(sessionsDir)) {
+  let match = null;
+  for (const item of findLatestCodexRollouts(sessionsDir, sinceMs > 0 ? Infinity : 20)) {
+    // Older unmodified rollouts cannot contain a newly started local session.
+    if (sinceMs > 0 && item.mtimeMs < sinceMs) break;
     try {
-      const head = fs.readFileSync(item.file, 'utf8').slice(0, 8192);
+      const head = rolloutHead(item.file);
       let sessionId = '';
       let matchedCwd = false;
       for (const line of head.split('\n')) {
@@ -174,18 +223,26 @@ function matchCodexSessionForCwd(cwd, sessionsDir = CODEX_SESSIONS_DIR) {
         let ev;
         try { ev = JSON.parse(line); } catch { continue; }
         if (ev?.type === 'session_meta') {
+          if (sinceMs > 0) {
+            const time = Date.parse(ev.timestamp) || Date.parse(ev.payload?.timestamp);
+            if (!(time >= sinceMs) || String(ev.payload?.originator || '').toLowerCase().includes('exec')) continue;
+          }
           sessionId = ev.payload?.session_id || ev.payload?.id || sessionId;
           if (ev.payload?.cwd === cwd) matchedCwd = true;
-        } else if (ev?.type === 'turn_context' && ev.payload?.cwd === cwd) {
+        } else if (!sinceMs && ev?.type === 'turn_context' && ev.payload?.cwd === cwd) {
           matchedCwd = true;
         }
       }
-      if (matchedCwd && sessionId) return { id: sessionId, file: item.file };
+      if (matchedCwd && sessionId) {
+        if (match) return null; // Multiple recent sessions in the same cwd: don't guess.
+        match = { id: sessionId, file: item.file };
+        if (!sinceMs) return match;
+      }
     } catch {
       /* ignore */
     }
   }
-  return null;
+  return match;
 }
 
 /** Discover interactive claude/codex CLI processes running on the local machine. */
@@ -193,6 +250,7 @@ export function listCliProcessSessions({
   runSync = spawnSync,
   claudeProjectsDir = CLAUDE_PROJECTS_DIR,
   codexSessionsDir = CODEX_SESSIONS_DIR,
+  sinceMs = 0,
   now = Date.now(),
 } = {}) {
   let psOut = '';
@@ -208,7 +266,7 @@ export function listCliProcessSessions({
     const cwd = readProcessCwd(p.pid, runSync);
     const matched = p.kind === 'claude'
       ? newestClaudeSessionForCwd(cwd, claudeProjectsDir)
-      : matchCodexSessionForCwd(cwd, codexSessionsDir);
+      : matchCodexSessionForCwd(cwd, codexSessionsDir, { sinceMs });
     return {
       sessionId: matched?.id || `${p.kind}-pid-${p.pid}`,
       kind: p.kind,
@@ -252,7 +310,9 @@ export function sessionLabel(s) {
   const age = s.ageMin != null
     ? (s.ageMin < 60 ? `${s.ageMin}m` : `${Math.floor(s.ageMin / 60)}h${s.ageMin % 60}m`)
     : '-';
-  return `[${kind}] ${id} · ${dir}${s.pid ? ` · pid ${s.pid}` : ''} · ${age}`;
+  const title = [s.taskId && `#${s.taskId}`, s.name, s.paneId, s.offline ? 'offline' : s.status,
+    (s.synthetic || (s.kind !== 'dsh' && !s.paneId)) && '只读'].filter(Boolean).join(' · ');
+  return `[${kind}] ${id} · ${dir}${s.pid ? ` · pid ${s.pid}` : ''} · ${age}${title ? ` · ${title}` : ''}`;
 }
 
 /** Resolve a session reference by id prefix, cwd substring, or exact pid. */
@@ -278,31 +338,46 @@ export function resolveSession(ref, sessions = listAllSessions()) {
   return { error: `找不到匹配 "${ref}" 的会话`, sessions };
 }
 
-/** Parse `grok export <sessionId>` Markdown into structured user/assistant turns. */
+/** Parse exporter sections, leaving ordinary reply headings and fenced examples intact. */
 export function parseGrokMarkdown(markdown) {
+  const lines = String(markdown || '').split(/\r?\n/);
   const turns = [];
-  let current = null;
-  for (const line of String(markdown || '').split('\n')) {
-    if (/^##\s+User\s*$/.test(line)) {
-      if (current) turns.push({ role: current.role, text: current.lines.join('\n').trim() });
-      current = { role: 'user', lines: [] };
-    } else if (/^##\s+Assistant\s*$/.test(line)) {
-      if (current) turns.push({ role: current.role, text: current.lines.join('\n').trim() });
-      current = { role: 'assistant', lines: [] };
-    } else if (current) {
-      current.lines.push(line);
+  let role = null, start = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const fence = (role === 'assistant' || role === 'user') && line.match(/^ {0,3}(`{3,}|~{3,})/);
+    if (fence) {
+      const close = new RegExp(`^ {0,3}${fence[1][0]}{${fence[1].length},}\\s*$`);
+      // Only a *paired* fence shields headings. An unfinished fence at the end
+      // of a section must not hide the rest of the session export.
+      for (let j = i + 1; j < lines.length; j++) {
+        if (close.test(lines[j])) { i = j; break; }
+      }
+      continue;
     }
+    const header = /^##\s+(User|Assistant|Tools)\s*$/.exec(line);
+    if (!header || lines[i - 1]?.trim() || lines[i + 1]?.trim()) continue;
+    if (header[1] === 'Tools') {
+      let j = i + 1;
+      while (j < lines.length && !lines[j].trim()) j++;
+      if (!/^- [A-Za-z][\w .-]*:/.test(lines[j] ?? '')) continue;
+    }
+    if (role) turns.push({ role, text: lines.slice(start, i).join('\n').trim() });
+    role = header[1].toLowerCase();
+    start = i + 1;
   }
-  if (current) turns.push({ role: current.role, text: current.lines.join('\n').trim() });
+  if (role) turns.push({ role, text: lines.slice(start).join('\n').trim() });
 
   const lastUser = [...turns].reverse().find((t) => t.role === 'user' && t.text);
   const lastAssistant = [...turns].reverse().find((t) => t.role === 'assistant' && t.text);
   const assistantTurns = turns.filter((t) => t.role === 'assistant' && t.text).length;
   return {
     turns,
+    userCount: turns.filter((t) => t.role === 'user').length,
     turnCount: assistantTurns,
     lastUserText: lastUser?.text ?? '',
     lastAssistantText: lastAssistant?.text ?? '',
+    lastSectionRole: turns.at(-1)?.role ?? null,
   };
 }
 
@@ -310,6 +385,7 @@ export function parseGrokMarkdown(markdown) {
 export function parseCodexRollout(jsonl) {
   let lastUserText = '';
   let lastAssistantText = '';
+  let working = false, currentProgress = '';
   let lastEventAt = null;
   let turnCount = 0;
   let eventCount = 0;
@@ -325,10 +401,16 @@ export function parseCodexRollout(jsonl) {
 
     if (ev.type === 'event_msg') {
       const p = ev.payload ?? {};
-      if (p.type === 'user_message' && typeof p.message === 'string' && p.message.trim()) {
-        lastUserText = p.message.trim();
+      if (p.type === 'user_message') {
+        working = true;
+        currentProgress = '';
+        if (typeof p.message === 'string' && p.message.trim()) lastUserText = p.message.trim();
+      } else if (['task_complete', 'turn_aborted', 'task_started'].includes(p.type)) {
+        working = false;
+        currentProgress = '';
       } else if (p.type === 'agent_message' && typeof p.message === 'string' && p.message.trim()) {
         lastAssistantText = p.message.trim();
+        currentProgress = working && p.phase !== 'final_answer' ? lastAssistantText : '';
         turnCount++;
       }
     } else if (ev.type === 'response_item' && ev.payload?.type === 'function_call') {
@@ -348,46 +430,55 @@ export function parseCodexRollout(jsonl) {
     lastEventLabel: lastEventAt ? fmtTime(lastEventAt) : '-',
     lastUserText,
     lastAssistantText,
+    ...(currentProgress && { currentProgress }),
     recentTools,
     runningJob: null,
   };
+}
+
+function textFromContent(content) {
+  if (typeof content === 'string') return content.trim();
+  if (!Array.isArray(content)) return '';
+  return content.filter((b) => b?.type === 'text' && typeof b.text === 'string')
+    .map((b) => b.text).join('\n').trim();
 }
 
 /** Parse Claude Code project JSONL transcript into a session summary. */
 export function parseClaudeJsonl(jsonl) {
   let lastUserText = '';
   let lastAssistantText = '';
+  let working = false, currentProgress = '';
   let lastEventAt = null;
   let turnCount = 0;
   let eventCount = 0;
   const recentTools = [];
 
-  const textFromContent = (content) => {
-    if (typeof content === 'string') return content.trim();
-    if (!Array.isArray(content)) return '';
-    return content
-      .filter((b) => b?.type === 'text' && typeof b.text === 'string')
-      .map((b) => b.text)
-      .join('\n')
-      .trim();
-  };
-
   for (const line of String(jsonl || '').split('\n')) {
     if (!line.trim()) continue;
     let ev;
     try { ev = JSON.parse(line); } catch { continue; }
+    if (ev?.isSidechain === true || !ev) continue;
     eventCount++;
     const ts = Date.parse(ev.timestamp);
     if (Number.isFinite(ts)) lastEventAt = ts;
 
     const msg = ev.message;
-    if (ev.type === 'user' && msg) {
-      const txt = textFromContent(msg.content);
-      if (txt) lastUserText = txt;
-    } else if (ev.type === 'assistant' && msg) {
+    if (ev.type === 'user' && msg && !ev.isMeta) {
       const txt = textFromContent(msg.content);
       if (txt) {
+        lastUserText = txt;
+        working = true;
+        currentProgress = '';
+      }
+    } else if (ev.type === 'assistant' && msg) {
+      const txt = textFromContent(msg.content);
+      if (msg.stop_reason === 'end_turn' || ev.isApiErrorMessage) {
+        working = false;
+        currentProgress = '';
+      }
+      if (txt) {
         lastAssistantText = txt;
+        if (working) currentProgress = txt;
         turnCount++;
       }
       if (Array.isArray(msg.content)) {
@@ -412,6 +503,7 @@ export function parseClaudeJsonl(jsonl) {
     lastEventLabel: lastEventAt ? fmtTime(lastEventAt) : '-',
     lastUserText,
     lastAssistantText,
+    ...(currentProgress && { currentProgress }),
     recentTools,
     runningJob: null,
   };
@@ -442,19 +534,236 @@ function findTranscriptById(sessionId, kind, { claudeProjectsDir = CLAUDE_PROJEC
     } catch { /* ignore */ }
   }
   if (kind === 'codex') {
-    for (const item of findLatestCodexRollouts(codexSessionsDir, 50)) {
-      if (item.file.includes(sessionId)) return item.file;
+    for (const item of findLatestCodexRollouts(codexSessionsDir, Infinity)) {
+      const name = path.basename(item.file);
+      if (name === `${sessionId}.jsonl` || name.endsWith(`-${sessionId}.jsonl`)) return item.file;
     }
   }
   return null;
+}
+
+function readJson(file) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
+}
+
+function validSessionId(id) {
+  return typeof id === 'string' && id !== '.' && id !== '..' && /^[\w.-]+$/.test(id);
+}
+
+// Child model accounting can share its parent's turnNumber and finish earlier.
+// It does not represent a completed turn of the interactive conversation.
+const primaryGrokTurns = turns => turns.filter(t => t && !String(t.turnId || '').startsWith('usage:'));
+
+export function readGrokSessionState(sessionId, { grokSessionsDir = GROK_SESSIONS_DIR } = {}) {
+  if (!validSessionId(sessionId)) return null;
+  const dir = path.join(grokSessionsDir, sessionId);
+  const usage = readJson(path.join(dir, 'usage.json'));
+  if (!usage) return null;
+  const meta = readJson(path.join(dir, 'meta.json'));
+  return {
+    turns: Array.isArray(usage.turns) ? primaryGrokTurns(usage.turns) : [],
+    usageUpdatedAtMs: Date.parse(usage.updatedAt) || 0,
+    metaUpdatedAtMs: Number(meta?.updatedAtMs) || 0,
+  };
+}
+
+export function detectSessionKind(sessionId, opts = {}) {
+  if (!validSessionId(sessionId)) return null;
+  try {
+    if (fs.statSync(path.join(opts.grokSessionsDir ?? GROK_SESSIONS_DIR, sessionId)).isDirectory()) return 'grok';
+  } catch { /* No Grok session directory. */ }
+  for (const kind of ['claude', 'codex']) {
+    if (findTranscriptById(sessionId, kind, opts)) return kind;
+  }
+  return null;
+}
+
+function exportGrok(sessionId, { runSync = spawnSync, grokBin = config.cliAgents.grok.bin }) {
+  try {
+    const res = runSync(grokBin, ['export', sessionId], {
+      encoding: 'utf8', timeout: 10_000, maxBuffer: 8 * 1024 * 1024,
+    });
+    if (res.error) throw res.error;
+    if (res.status !== 0) return { error: (res.stderr || res.stdout || `grok export exit ${res.status}`).trim().slice(0, 300) };
+    return parseGrokMarkdown(res.stdout);
+  } catch (e) { return { error: `无法导出 grok 会话: ${e.message}` }; }
+}
+
+// Grok exports several assistant/tool sections per prompt. Only the final
+// section before the next prompt can be the recorded turn's conclusion.
+function grokReply(parsed, prompt) {
+  let number = 0, reply = '';
+  for (const section of parsed.turns) {
+    if (section.role === 'user' && ++number > prompt) break;
+    if (number === prompt) reply = section.role === 'assistant' ? section.text : '';
+  }
+  return reply;
+}
+
+function grokCurrentProgress(sessionId, parsed, { grokSessionsDir = GROK_SESSIONS_DIR }) {
+  if (parsed.lastSectionRole !== 'assistant' || !parsed.userCount || !validSessionId(sessionId)) return '';
+  let completed;
+  try {
+    const file = path.join(grokSessionsDir, sessionId, 'usage.json');
+    const { turns } = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!Array.isArray(turns)) return '';
+    const primary = primaryGrokTurns(turns);
+    completed = Math.max(primary.length, Number(primary.at(-1)?.turnNumber) || 0);
+  } catch (err) {
+    // Grok creates usage.json at the end of the first turn. A partial
+    // write or a read failure, on the other hand, tells us nothing.
+    if (err.code !== 'ENOENT') return '';
+    completed = 0;
+  }
+  return parsed.userCount === completed + 1 ? parsed.turns.at(-1).text : '';
+}
+
+function grokCompletion(sessionId, opts, sinceMs) {
+  const state = readGrokSessionState(sessionId, opts);
+  let turn, endedAtMs, prompt;
+  for (const [index, t] of (state?.turns ?? []).entries()) {
+    const time = Date.parse(t?.endedAt);
+    if (time >= sinceMs && (!turn || (opts.first === true ? time < endedAtMs : time >= endedAtMs))) {
+      turn = t;
+      endedAtMs = time;
+      prompt = Number(t.turnNumber) || index + 1;
+    }
+  }
+  const empty = { turnEnd: null, reply: '' };
+  if (!turn) return empty;
+  const withinFlushWindow = (opts.now ?? Date.now()) - endedAtMs < 60_000;
+  const pending = { ...empty, pending: true };
+  const file = path.join(opts.grokSessionsDir ?? GROK_SESSIONS_DIR, sessionId, 'session.sqlite');
+  let reply = readGrokTurn(file, turn.turnId);
+  if (reply === null) {
+    // Older Grok versions only export Markdown. A native turn ID is more
+    // precise: internal turns need not produce a visible "## User" heading.
+    if (withinFlushWindow && state.metaUpdatedAtMs && state.metaUpdatedAtMs < endedAtMs) return pending;
+    const parsed = exportGrok(sessionId, opts);
+    if (parsed.error) return withinFlushWindow ? pending : { ...empty, error: parsed.error };
+    reply = grokReply(parsed, prompt);
+  }
+  if (withinFlushWindow && !reply) return pending;
+  const kind = reply ? 'completed' : 'reply-unavailable';
+  return { turnEnd: { time: endedAtMs, turn: turn.turnNumber, data: { reason: { kind } } }, reply };
+}
+
+function* transcriptEvents(text) {
+  for (const line of text.split('\n')) {
+    try { const ev = JSON.parse(line); if (ev) yield ev; } catch { /* Partial JSONL write. */ }
+  }
+}
+
+// Catch-up may span a large tool transcript. Keep at most a chunk and one
+// unfinished JSONL record in memory, even when the cursor is near the start.
+function* completionEvents(file, size, bytes) {
+  if (bytes <= 1024 * 1024) return yield* transcriptEvents(readTailText(file, bytes));
+  const fd = fs.openSync(file, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(1024 * 1024);
+    const decoder = new StringDecoder('utf8');
+    let offset = Math.max(0, size - bytes), partial = '';
+    while (offset < size) {
+      const n = fs.readSync(fd, buf, 0, Math.min(buf.length, size - offset), offset);
+      if (!n) break;
+      offset += n;
+      const text = partial + decoder.write(buf.subarray(0, n));
+      const split = text.lastIndexOf('\n') + 1;
+      yield* transcriptEvents(text.slice(0, split));
+      partial = text.slice(split);
+    }
+    yield* transcriptEvents(partial + decoder.end());
+  } finally { fs.closeSync(fd); }
+}
+
+function codexCompletion(events, select) {
+  let lastMessage = '', turnEnd = null, reply = '';
+  for (const ev of events) {
+    if (ev.type !== 'event_msg') continue;
+    const p = ev.payload ?? {};
+    if (p.type === 'user_message' || p.type === 'task_started' || p.type === 'turn_aborted') lastMessage = '';
+    if (p.type === 'agent_message' && p.message) lastMessage = p.message;
+    if (p.type !== 'task_complete') continue;
+    const time = Date.parse(ev.timestamp) || (p.completed_at != null ? Number(p.completed_at) * 1000 : NaN);
+    if (select(time, turnEnd)) {
+      turnEnd = { time, data: { reason: { kind: 'completed' } } };
+      reply = String(p.last_agent_message || lastMessage || '').trim();
+    }
+    lastMessage = '';
+  }
+  return { turnEnd, reply };
+}
+
+function claudeCompletion(events, select) {
+  let lastText = '', turnEnd = null, fallback = '', completedBlocks = null;
+  const messages = new Map();
+  for (const ev of events) {
+    if (ev.isSidechain === true) continue;
+    const msg = ev.message ?? {};
+    if (ev.type === 'user' && !ev.isMeta && textFromContent(msg.content)) {
+      // Tool results also have type "user", but do not start a new prompt.
+      lastText = '';
+      messages.clear();
+    }
+    if (ev.type !== 'assistant') continue;
+    if (msg.id && !messages.has(msg.id)) messages.set(msg.id, []);
+    const blocks = messages.get(msg.id);
+    const part = textFromContent(msg.content);
+    if (part) {
+      blocks?.push(part);
+      lastText = blocks ? blocks.join('\n') : part;
+    }
+    const time = Date.parse(ev.timestamp);
+    if ((msg.stop_reason === 'end_turn' || ev.isApiErrorMessage === true) && select(time, turnEnd)) {
+      turnEnd = { time, data: { reason: { kind: ev.isApiErrorMessage ? 'error' : 'completed' } } };
+      completedBlocks = blocks;
+      fallback = lastText;
+    }
+  }
+  return { turnEnd, reply: completedBlocks?.join('\n') || fallback };
+}
+
+/** Latest recorded turn at or after sinceMs, or earliest for cursor replay with first:true. */
+export function readSessionCompletion(sessionId, opts = {}) {
+  const kind = opts.kind || detectSessionKind(sessionId, opts);
+  const sinceMs = opts.sinceMs ?? 0;
+  const first = opts.first === true;
+  if (kind === 'dsh') return (opts.dshCompletionFn ?? readDshCompletion)(sessionId, {
+    sinceMs, ...(first && { first }), ...(opts.transcriptFile && { file: opts.transcriptFile }),
+  });
+  if (kind === 'grok') return grokCompletion(sessionId, opts, sinceMs);
+  const empty = { turnEnd: null, reply: '' };
+  if (!['claude', 'codex'].includes(kind)) return empty;
+  const file = opts.transcriptFile || findTranscriptById(sessionId, kind, opts);
+  if (!file) return empty;
+  try {
+    const parse = kind === 'codex' ? codexCompletion : claudeCompletion;
+    // A busy turn can push another completion outside the usual 1 MiB
+    // window. Widen it until we see the preceding boundary or reach BOF.
+    const size = fs.statSync(file).size;
+    for (let bytes = 1024 * 1024; ; bytes *= 2) {
+      let beforeCursor = false;
+      const result = parse(completionEvents(file, size, bytes), (time, previous) => {
+        if (time < sinceMs) beforeCursor = true;
+        return time >= sinceMs && (!previous || (first ? time < previous.time : time >= previous.time));
+      });
+      if (!first || beforeCursor || bytes >= size) return { ...result, transcriptFile: file };
+    }
+  } catch (e) { return { ...empty, error: e.message }; }
+}
+
+/** Best-effort salvage on window exit; text by itself is not a completion signal. */
+export function readSessionTranscript(sessionId, opts = {}) {
+  const kind = opts.kind || detectSessionKind(sessionId, opts);
+  if (!kind) return { reply: '' };
+  const sum = summarizeSession({ sessionId, kind, cwd: opts.cwd || '', transcriptFile: opts.transcriptFile }, opts);
+  return { reply: sum?.error ? '' : String(sum?.lastAssistantText || '').trim(), error: sum?.error };
 }
 
 /** Produce a unified summary of any local agent session (dsh / grok / claude / codex). */
 export function summarizeSession(sessionOrId, opts = {}) {
   const {
     dshSummarize = summarizeDshSession,
-    runSync = spawnSync,
-    grokBin = config.cliAgents.grok.bin,
     sessions = null,
   } = opts;
 
@@ -464,21 +773,14 @@ export function summarizeSession(sessionOrId, opts = {}) {
   const kind = session?.kind || 'dsh';
 
   if (kind === 'dsh') {
-    const res = dshSummarize(session.sessionId);
+    const res = dshSummarize(session.sessionId, { file: session.transcriptFile });
     return res.error ? res : { ...res, kind: 'dsh', sessionId: session.sessionId, cwd: session.cwd || '' };
   }
 
   if (kind === 'grok') {
-    const res = runSync(grokBin, ['export', session.sessionId], {
-      encoding: 'utf8',
-      timeout: 10_000,
-      maxBuffer: 8 * 1024 * 1024,
-    });
-    if (res.error) return { error: `无法导出 grok 会话: ${res.error.message}` };
-    if (res.status !== 0) {
-      return { error: (res.stderr || res.stdout || `grok export exit ${res.status}`).trim().slice(0, 300) };
-    }
-    const parsed = parseGrokMarkdown(res.stdout);
+    const parsed = exportGrok(session.sessionId, opts);
+    if (parsed.error) return parsed;
+    const currentProgress = grokCurrentProgress(session.sessionId, parsed, opts);
     return {
       kind: 'grok',
       sessionId: session.sessionId,
@@ -488,7 +790,8 @@ export function summarizeSession(sessionOrId, opts = {}) {
       lastEventAt: Date.now(),
       lastEventLabel: fmtTime(Date.now()),
       lastUserText: parsed.lastUserText,
-      lastAssistantText: parsed.lastAssistantText,
+      lastAssistantText: grokReply(parsed, parsed.userCount),
+      ...(currentProgress && { currentProgress }),
       recentTools: [],
       runningJob: null,
     };
@@ -523,7 +826,7 @@ export async function sendToSession(
   if (kind === 'dsh') {
     return injectDshImpl(session.sessionId, instruction, { submit });
   }
-  if (session.synthetic || /^(?:claude|codex)-pid-\d+$/.test(String(session.sessionId || ''))) {
+  if (!session.sessionId || session.synthetic || /^(?:claude|codex)-pid-\d+$/.test(session.sessionId)) {
     return { ok: false, error: `该 ${kind} 会话尚未生成可续接的 sessionId，无法远程下发指令` };
   }
   if (!['grok', 'claude', 'codex'].includes(kind)) {
@@ -535,11 +838,14 @@ export async function sendToSession(
     cwd: session.cwd || config.workspace,
     sessionId: session.sessionId,
   });
+  if (res.sessionId && res.sessionId !== session.sessionId) {
+    return { ok: false, error: `${kind} 返回的会话 ID 与目标不符，已保留原绑定。请先核对执行结果，避免重复下发。` };
+  }
   return {
     ok: true,
     mode: 'resume',
     kind,
-    sessionId: res.sessionId || session.sessionId,
+    sessionId: session.sessionId,
     reply: res.text,
     usage: res.usage,
   };

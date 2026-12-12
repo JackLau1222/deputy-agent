@@ -3,6 +3,7 @@ import os from 'node:os';
 import { store as defaultStore } from './store.js';
 import { readTailEvents, transcriptPath } from './dsh.js';
 import { listAllSessions, summarizeSession, replySignature, sessionLabel } from './sessions.js';
+import { bindMessageSession } from './reply-routing.js';
 import { log } from './log.js';
 
 /**
@@ -186,7 +187,8 @@ export async function watchSessionsOnce(
       store.setJson(msgKey(sessionId), notice);
       log.info(`会话完成通知 → ${sessionLabel(session)}`);
       try {
-        await notify(notice);
+        const sentIds = await notify(notice);
+        bindMessageSession(store, sentIds, { sessionId: session.sessionId, kind, cwd: session.cwd });
       } catch (err) {
         log.error('推送会话通知失败:', err?.message ?? err);
       }
@@ -224,7 +226,8 @@ export async function watchSessionsOnce(
       store.setJson(msgKey(session.sessionId), notice);
       log.info(`会话完成通知 → ${sessionLabel(session)}`);
       try {
-        await notify(notice);
+        const sentIds = await notify(notice);
+        bindMessageSession(store, sentIds, { sessionId: session.sessionId, kind: 'dsh', cwd: session.cwd });
       } catch (err) {
         log.error('推送会话通知失败:', err?.message ?? err);
       }

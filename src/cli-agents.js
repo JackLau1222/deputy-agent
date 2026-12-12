@@ -1,3 +1,4 @@
+import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
 import { config, CLI_BACKENDS, ALL_BACKENDS } from './config.js';
@@ -155,23 +156,54 @@ export async function listGrokModels({ bin = config.cliAgents.grok.bin, runImpl 
 const builders = { grok: buildGrokArgs, claude: buildClaudeArgs, codex: buildCodexArgs, custom: buildCustomArgs };
 const parsers = { grok: parseGrokOutput, claude: parseClaudeOutput, codex: parseCodexOutput, custom: parseCustomOutput };
 
-export async function runCliAgent({ backend, prompt, cwd, sessionId, model, cfg = config, runImpl = runGrouped }) {
+export const MODULE_AI_SANDBOX_PREFIX = 'deputy-mod-ai-';
+
+export function buildRestrictedCliArgs(backend, { promptFile, systemFile, cwd, model } = {}) {
+  // Before enabling ai.enabled for Grok, verify locally that --tools "" disables all built-ins.
+  // Add --disallowed-tools if a future binary ignores the empty list.
+  if (backend === 'grok') return ['--prompt-file', promptFile, ...flag('--system-prompt-file', systemFile),
+    '--output-format', 'json', '--cwd', cwd, '--tools', '', '--permission-mode', 'plan', '--max-turns', '1',
+    '--no-memory', '--no-subagents', '--disable-web-search', ...flag('-m', model)];
+  if (backend === 'claude') return ['-p', '--output-format', 'json', '--tools', '', '--permission-mode', 'plan',
+    '--max-turns', '1', '--no-session-persistence', ...flag('--model', model)];
+  if (backend === 'codex') return ['exec', '--json', '--skip-git-repo-check', '-s', 'read-only', '-C', cwd, ...flag('-m', model), '-'];
+  throw new Error('不支持此受限后端');
+}
+
+export async function runCliAgent({ backend, prompt, systemPrompt = '', restricted = false, timeoutMs, signal, cwd, sessionId, model, cfg = config, runImpl = runGrouped }) {
   if (!CLI_BACKENDS.includes(backend)) throw new Error(`不支持的 CLI 后端：${backend}`);
   const settings = cfg.cliAgents[backend];
   if (!settings?.bin) throw new Error(`尚未配置 ${backend} CLI 路径`);
   cwd ??= cfg.workspace;
   const opts = { ...settings, prompt, cwd, sessionId, model: model ?? settings.model };
+  if (restricted && backend === 'custom') throw new Error('不支持此受限后端');
   if (backend === 'custom') {
     try { opts.argsTemplate = JSON.parse(settings.argsJson ?? '["{prompt}"]'); }
     catch { throw new Error('AGENT_CUSTOM_ARGS_JSON 不是有效的 JSON'); }
   }
-  const args = builders[backend](opts);
-  const { bin, timeoutMs } = settings;
-  let res;
+  const { bin } = settings;
+  timeoutMs ??= settings.timeoutMs;
+  let res, sandbox;
   try {
-    res = await runImpl(bin, args, { cwd, timeoutMs });
+    const options = { cwd, timeoutMs, ...(signal ? { signal } : {}) };
+    if (restricted) {
+      sessionId = undefined;
+      sandbox = fs.mkdtempSync(path.join(os.tmpdir(), MODULE_AI_SANDBOX_PREFIX));
+      options.cwd = opts.cwd = sandbox;
+      if (backend === 'grok') {
+        opts.promptFile = path.join(sandbox, 'prompt.txt');
+        fs.writeFileSync(opts.promptFile, prompt, { mode: 0o600 });
+        if (systemPrompt) {
+          opts.systemFile = path.join(sandbox, 'system.txt');
+          fs.writeFileSync(opts.systemFile, systemPrompt, { mode: 0o600 });
+        }
+      } else options.input = systemPrompt ? systemPrompt + '\n\n' + prompt : prompt;
+    }
+    const args = restricted ? buildRestrictedCliArgs(backend, opts) : builders[backend](opts);
+    res = await runImpl(bin, args, options);
     if (res.error) throw res.error;
   } catch (e) { throw new Error(`无法启动 ${backend} CLI (${bin}): ${e.message}`); }
+  finally { if (sandbox) fs.rmSync(sandbox, { recursive: true, force: true }); }
   if (res.timedOut) throw new Error(`${backend} CLI 执行超时（${Math.round(timeoutMs / 1000)}s）`);
   if (res.code !== 0) {
     const detail = (res.stderr || res.stdout || '').trim().slice(-500);

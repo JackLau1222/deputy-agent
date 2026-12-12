@@ -11,7 +11,7 @@ import {
   readCompletion as readDshCompletion,
   injectPrompt as injectDshPrompt,
 } from './dsh.js';
-import { runCliAgent } from './cli-agents.js';
+import { runCliAgent, MODULE_AI_SANDBOX_PREFIX } from './cli-agents.js';
 import { readGrokTurn } from './grok-turns.js';
 
 const HOME = os.homedir();
@@ -61,6 +61,7 @@ export function listGrokSessions({
     const startedAt = Date.parse(item.opened_at) || now;
     const prev = byId.get(sessionId);
     if (prev && prev.startedAt >= startedAt) continue;
+    if (isInternalModuleAiCwd(item.cwd)) continue;
     byId.set(sessionId, {
       sessionId,
       kind: 'grok',
@@ -264,6 +265,7 @@ export function listCliProcessSessions({
   const procs = parseCliProcesses(psOut, now);
   return procs.map((p) => {
     const cwd = readProcessCwd(p.pid, runSync);
+    if (isInternalModuleAiCwd(cwd)) return null;
     const matched = p.kind === 'claude'
       ? newestClaudeSessionForCwd(cwd, claudeProjectsDir)
       : matchCodexSessionForCwd(cwd, codexSessionsDir, { sinceMs });
@@ -277,7 +279,7 @@ export function listCliProcessSessions({
       ...(matched?.file ? { transcriptFile: matched.file } : {}),
       synthetic: !matched?.id,
     };
-  });
+  }).filter(Boolean);
 }
 
 /** Discover ALL live local agent sessions (dsh + grok + interactive claude/codex). */
@@ -849,4 +851,15 @@ export async function sendToSession(
     reply: res.text,
     usage: res.usage,
   };
+}
+
+const tmpDir = os.tmpdir();
+let realTmpDir = tmpDir;
+try { realTmpDir = fs.realpathSync(tmpDir); } catch { /* temporary directory may not exist yet */ }
+
+function isInternalModuleAiCwd(cwd) {
+  const dir = String(cwd);
+  return dir.startsWith(path.join(tmpDir, MODULE_AI_SANDBOX_PREFIX))
+    || dir.startsWith(path.join(realTmpDir, MODULE_AI_SANDBOX_PREFIX))
+    || dir.includes('/' + MODULE_AI_SANDBOX_PREFIX);
 }

@@ -114,6 +114,11 @@ const cliAgents = {
 };
 
 export const config = {
+  modules: {
+    configPath: process.env.DEPUTY_MODULES_CONFIG || path.join(HOME, '.config/deputy-agent/modules.json'),
+    rpcTimeoutMs: Number(process.env.MODULE_RPC_TIMEOUT_MS || 120_000),
+    rpcMaxConcurrency: Math.max(1, Number(process.env.MODULE_RPC_MAX_CONCURRENCY || 2)),
+  },
   root: ROOT,
   dataDir: DATA_DIR,
   /** Default cwd for bash/read/write tools. */

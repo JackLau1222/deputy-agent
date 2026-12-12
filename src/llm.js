@@ -72,6 +72,7 @@ export async function createMessage({
   fetchImpl = fetch,
   sleepImpl = defaultSleep,
   maxAttempts = 4,
+  signal,
 }) {
   const body = buildRequestBody({ model: model || undefined, system, messages, tools, toolChoice, maxTokens, promptCache });
 
@@ -88,7 +89,7 @@ export async function createMessage({
           'anthropic-version': '2023-06-01',
         },
         body: JSON.stringify(body),
-        signal: controller.signal,
+        signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
       });
 
       if (!res.ok) {

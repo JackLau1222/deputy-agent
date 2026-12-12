@@ -20,6 +20,17 @@ const SCHEMA = `
   );
   CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages (chat_id, id);
 
+  CREATE TABLE IF NOT EXISTS module_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, module_id TEXT NOT NULL, dedupe_key TEXT, chat_id TEXT,
+    kind TEXT NOT NULL, priority TEXT NOT NULL, payload_json TEXT NOT NULL, status TEXT NOT NULL,
+    release_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER NOT NULL DEFAULT 0,
+    message_ids_json TEXT, error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_module_outbox_live_dedupe ON module_outbox(module_id, dedupe_key)
+    WHERE dedupe_key IS NOT NULL AND status != 'dry_run';
+  CREATE INDEX IF NOT EXISTS idx_module_outbox_due ON module_outbox(status, release_at, next_attempt_at);
+  CREATE INDEX IF NOT EXISTS idx_module_outbox_rate ON module_outbox(module_id, kind, status, updated_at);
+
   CREATE TABLE IF NOT EXISTS kv (
     key   TEXT PRIMARY KEY,
     value TEXT    NOT NULL,
@@ -300,6 +311,64 @@ export function createStore(dbPath, historyLimit = () => config.agent.historyMes
 
     setJson(key, value) {
       stmts.kvSet.run(key, JSON.stringify(value), Date.now());
+    },
+
+    enqueueModuleOutputs(rows) {
+      const insert = db.prepare(`INSERT OR IGNORE INTO module_outbox
+        (module_id,dedupe_key,chat_id,kind,priority,payload_json,status,release_at,created_at,updated_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?)`);
+      let inserted = 0;
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        for (const r of rows) {
+          const t = r.now ?? r.createdAt ?? Date.now();
+          inserted += insert.run(r.moduleId, r.dedupeKey ?? null, r.chatId ?? null, r.kind, r.priority,
+            r.payloadJson ?? JSON.stringify(r.payload), r.status, r.releaseAt, t, t).changes;
+        }
+        db.exec('COMMIT');
+        return { inserted, ignored: rows.length - inserted };
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+    },
+    dueModuleOutbox(now = Date.now(), limit = 50) {
+      return db.prepare(`SELECT * FROM module_outbox WHERE status IN ('pending','held') AND release_at <= ?
+        AND next_attempt_at <= ? ORDER BY id LIMIT ?`).all(now, now, limit);
+    },
+    markModuleOutboxSent(id, { chatId, messageIds = [], now = Date.now() }) {
+      db.prepare(`UPDATE module_outbox SET status='sent',chat_id=?,message_ids_json=?,error=NULL,updated_at=? WHERE id=?`)
+        .run(chatId, JSON.stringify(messageIds), now, id);
+    },
+    markModuleOutboxHeld(id, { releaseAt, now = Date.now() }) {
+      db.prepare("UPDATE module_outbox SET status='held',release_at=?,updated_at=? WHERE id=?").run(releaseAt, now, id);
+    },
+    markModuleOutboxRetry(id, { attempts, nextAttemptAt, error = null, failed = false, now = Date.now() }) {
+      db.prepare(`UPDATE module_outbox SET status=?,attempts=?,next_attempt_at=?,error=?,updated_at=? WHERE id=?`)
+        .run(failed ? 'failed' : 'pending', attempts, nextAttemptAt, error, now, id);
+    },
+    countModuleOutboxSentSince(moduleId, kind, sinceMs) {
+      return db.prepare("SELECT count(*) AS n FROM module_outbox WHERE module_id=? AND kind=? AND status='sent' AND updated_at>=?")
+        .get(moduleId, kind, sinceMs).n;
+    },
+    recentModuleDryRuns(moduleId, limit = 5) {
+      return db.prepare(`SELECT id,kind,priority,payload_json,created_at FROM module_outbox
+        WHERE module_id=? AND status='dry_run' ORDER BY id DESC LIMIT ?`).all(moduleId, limit);
+    },
+    moduleOutboxSummary(moduleId) {
+      const counts = { pending: 0, held: 0, sent: 0, dry_run: 0, failed: 0 };
+      for (const row of db.prepare('SELECT status,count(*) AS n FROM module_outbox WHERE module_id=? GROUP BY status').all(moduleId)) {
+        counts[row.status] = row.n;
+      }
+      return counts;
+    },
+    pruneModuleOutbox(moduleId, beforeMs) {
+      return db.prepare("DELETE FROM module_outbox WHERE module_id=? AND status IN ('sent','dry_run','failed') AND updated_at<?")
+        .run(moduleId, beforeMs).changes;
+    },
+    pruneModuleReplyBindings(moduleId, beforeMs) {
+      return db.prepare(`DELETE FROM kv WHERE key LIKE 'reply:msg:%' AND json_valid(value)
+        AND json_extract(value,'$.moduleId')=? AND json_extract(value,'$.ts')<?`).run(moduleId, beforeMs).changes;
     },
 
     startRun({ chatId, agent, task }) {

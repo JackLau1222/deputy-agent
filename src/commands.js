@@ -47,6 +47,7 @@ export function createCommandRouter(deps) {
   const {
     store,
     control,
+    modules,
     sendText,
     runTool,
     tasks,
@@ -69,6 +70,10 @@ export function createCommandRouter(deps) {
   });
 
   const catalog = [
+    {
+      name: '/mod', aliases: ['/modules'], help: '/mod list|status|run|pause|resume|mode|reload —— 管理外部模块',
+      run: ({ msg, args }) => modules ? modules.command(msg, args) : sendText(msg.chatId, '模块服务未启用。'),
+    },
     {
       name: '/agent',
       aliases: ['/backend', '切换代理'],
@@ -592,7 +597,8 @@ export function createCommandRouter(deps) {
         const lines = [
           '我支持这些用法：',
           '· 回复进度或结论即可继续原会话，/chat <内容> 直接问主助手',
-          ...catalog.filter((c) => c.name !== '/help').map((c) => `· ${c.help}`),
+          ...(!control || control.authorized(msg) ? (modules?.listCommands?.() ?? []).map(m => '· ' + m.name + ' —— ' + m.moduleId) : []),
+          ...catalog.filter((c) => c.name !== '/help' && (c.name !== '/mod' || !control || control.authorized(msg))).map((c) => `· ${c.help}`),
           '',
           config.schedule.enabled ? `每天 ${config.schedule.jiraDailyTime} 自动推 Jira 日报` : '日报和提醒未启用，不影响 /schedule 巡检。',
         ];
@@ -609,14 +615,22 @@ export function createCommandRouter(deps) {
 
   return {
     catalog,
+    reservedTriggers: () => new Set(byTrigger.keys()),
     async dispatch(msg, text) {
       const trimmed = String(text ?? '').trim();
       if (!trimmed) return false;
       const parts = trimmed.split(/\s+/);
       const head = (parts[0] || '').toLowerCase();
       const cmd = byTrigger.get(head);
-      if (!cmd) return false;
       const args = parts.slice(1);
+      if (!cmd) {
+        if (!modules?.matchCommand(head)) return false;
+        if (control && !control.authorized(msg)) {
+          await sendText(msg.chatId, '⛔ 仅允许在私聊中由授权用户管理本机 agent。');
+          return true;
+        }
+        return Boolean(await modules.handleCommand(msg, head, args, trimmed));
+      }
       if (args.length && (cmd.exact || (!head.startsWith('/') && !cmd.bareArgs?.(args)))) return false;
       if (control && !control.authorized(msg) && !['/whoami', '/help', '/approve', '/reject'].includes(cmd.name)) {
         await sendText(msg.chatId, '⛔ 仅允许在私聊中由授权用户管理本机 agent。');

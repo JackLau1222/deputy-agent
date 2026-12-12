@@ -56,6 +56,11 @@
 | REQ-047 | Codex 延迟注册 | 已启动但未拿到会话 ID 的周期任务按原任务号持久等待，不能重复启动或凭目录猜测，身份确认后才允许后续下发 |
 | REQ-048 | Grok 原生轮次与正文精确关联 | 忽略 `usage:` 子任务计费行；按原生 turnId 定位已完成快照和最终助手正文，不依赖导出 Markdown 的第 N 个用户提示。支持系统触发、重复提问、跨轮补发；不得转发工具、推理或其他轮次内容；无法确认正文时不得报告空白成功 |
 | REQ-049 | 按可用模型列表解析模型简称 | `/new --model`、`/model` 和 `spawn_agent` 使用目标后端的模型列表（优先 `MODEL_CHOICES`）；完整 ID 优先，支持简称、带引号的自然语言名称和轻微拼写错误。唯一匹配时显示并使用规范 ID；歧义或无匹配时提示候选，不启动、不改设置、不猜版本 |
+| REQ-050 | 外部模块注册校验与子进程协议 | 绝对路径、指令防冲突、Node 路径解析、进程组超时与同步中止、模块串行、JSON 收发与截断限制 |
+| REQ-051 | 受限模块 AI Unix 套接字网关 | 私有短路径、恒时鉴权、撤销及断连中止、次数与并发限制、截止时间、受限 CLI、隐藏临时会话、仅记录用量 |
+| REQ-052 | 外部模块调度器与故障隔离 | 非阻塞防重入、间隔合并、定点六小时补跑、状态按变更持久化、退避与限频告警 |
+| REQ-053 | 外部模块原子发件箱与输出策略 | 试运行不影响正式去重、动态目标、跨夜静默汇总、限流折叠与紧急放行、重试及按模块清理 |
+| REQ-054 | 外部模块飞书指令与引用回复路由 | 私聊授权管理与动态帮助、异步派发、父消息优先于根消息与裸指令、连续绑定和清理 |
 
 ## 测试与需求的映射
 
@@ -106,3 +111,8 @@
 | REQ-047 | `tests/recurring.test.js`, `tests/taskwatch.test.js` |
 | REQ-048 | `tests/grok-turns.test.js`, `tests/sessions.test.js`, `tests/control.test.js` |
 | REQ-049 | `tests/commands.test.js`, `tests/spawn.test.js`, `tests/recurring.test.js` |
+| REQ-050 | `tests/proc.test.js`, `tests/modules-host.test.js` |
+| REQ-051 | `tests/modules-rpc.test.js` |
+| REQ-052 | `tests/modules-host.test.js` |
+| REQ-053 | `tests/modules-output.test.js` |
+| REQ-054 | `tests/reply-routing.test.js`, `tests/modules-host.test.js` |

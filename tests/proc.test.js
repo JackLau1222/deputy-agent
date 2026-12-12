@@ -41,5 +41,28 @@ test('[REQ-029] stdout/stderr 独立保留最后 maxBytes 字节并返回非零�
   const result = await runGrouped('/bin/bash', ['-c', 'printf 1234; printf 567890; printf abcdefghij >&2; exit 3'], {
     maxBytes: 4,
   });
-  assert.deepEqual(result, { code: 3, signal: null, timedOut: false, stdout: '7890', stderr: 'ghij', error: null });
+  assert.deepEqual(result, { code: 3, signal: null, timedOut: false, stdout: '7890', stderr: 'ghij', error: null,
+    aborted: false, stdoutTruncated: true, stderrTruncated: true });
+});
+
+test('[REQ-050] 标准输入、提前退出、截断及进程组中止', async () => {
+  const exec = (script, opts) => runGrouped(process.execPath, ['-e', script], opts);
+  const result = await exec('process.stdin.pipe(process.stdout)', { input: 'abcdef', maxBytes: 3 });
+  assert.equal(result.stdout, 'def');
+  assert.ok(result.stdoutTruncated);
+  assert.equal((await exec('process.exit()', { input: 'x'.repeat(2000000) })).code, 0);
+  for (const sig of ['SIGTERM', 'SIGKILL']) {
+    const ctrl = new AbortController();
+    const p = runGrouped('/bin/bash', ['-c', 'sleep 60 & echo $!; wait'], { signal: ctrl.signal, timeoutMs: 5000 });
+    await delay(250);
+    ctrl.abort(sig);
+    const r = await p;
+    assert.ok(r.aborted);
+    assert.equal(r.signal, sig);
+    const pid = Number(r.stdout.trim());
+    assert.ok(pid > 0);
+    for (let i = 0; i < 10 && isRunning(pid); i++) await delay(20);
+    assert.equal(isRunning(pid), false);
+    assert.ok((await exec('process.exit()', { signal: ctrl.signal })).aborted);
+  }
 });

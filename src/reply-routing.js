@@ -29,14 +29,15 @@ export function bindMessageSession(store, messageIds, target) {
 }
 
 /** Look up whether an inbound Feishu message is replying to a bound task/agent session message. */
-export function resolveReplySession(store, msg) {
+export function resolveReplyBinding(store, msg) {
   if (!store?.getJson || !msg) return null;
   for (const id of [msg.parentId, msg.rootId]) {
     if (!id) continue;
     const hit = store.getJson(keyFor(id));
-    if (hit?.sessionId || hit?.taskId || hit?.main) {
+    if (hit?.moduleId || hit?.sessionId || hit?.taskId || hit?.main) {
       if (hit.chatId && hit.chatId !== msg.chatId) return { error: '引用的消息不属于当前聊天。' };
-      return hit;
+      if (hit.moduleId) return { type: 'module', ...hit, replyContext: hit.replyContext ?? null };
+      return { type: hit.main ? 'main' : 'session', ...hit };
     }
   }
   return null;
@@ -49,4 +50,15 @@ export function formatSessionBadge(target) {
   if (target.taskId != null) parts.push(`任务 #${target.taskId}`);
   parts.push(`${target.kind || 'agent'} ${shortId}`);
   return parts.join(' · ');
+}
+
+export function resolveReplySession(store, msg) {
+  const hit = resolveReplyBinding(store, msg);
+  return hit?.type === 'module' ? null : hit;
+}
+
+export function bindModuleReply(store, messageIds, { moduleId, chatId, replyContext, now = Date.now() }) {
+  const ids = [messageIds].flat().filter(id => typeof id === 'string' && id.trim());
+  for (const id of ids) store.setJson(keyFor(id), { moduleId, chatId, replyContext, ts: now });
+  return ids.length;
 }

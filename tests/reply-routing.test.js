@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createStore } from '../src/store.js';
-import { bindMessageSession, resolveReplySession, formatSessionBadge } from '../src/reply-routing.js';
+import { bindModuleReply, bindChatReply, resolveReplyBinding, bindMessageSession, resolveReplySession, formatSessionBadge } from '../src/reply-routing.js';
 import { buildTaskNotice, TASK_DONE } from '../src/tasks.js';
 import { toMessage } from '../src/poller.js';
 
@@ -62,4 +62,21 @@ test('[REQ-036] buildTaskNotice 展示短 session id 与引用回复提示；toM
   });
   assert.equal(replied.parentId, 'm1');
   assert.equal(replied.rootId, 'm0');
+});
+
+test('[REQ-054] 跨类型引用优先父消息，拒绝跨聊天且独立清理模块绑定', t => {
+  const store = createStore(':memory:');
+  t.after(() => store.close());
+  bindChatReply(store, ['main'], 'a');
+  bindMessageSession(store, ['session'], { chatId: 'a', sessionId: 's' });
+  assert.equal(bindModuleReply(store, ['mod', '', null], { moduleId: 'sample', chatId: 'a', now: 1 }), 1);
+  const msg = { chatId: 'a', parentId: 'mod', rootId: 'main' };
+  assert.equal(resolveReplySession(store, msg), null);
+  assert.equal(resolveReplyBinding(store, msg).type, 'module');
+  assert.ok(resolveReplyBinding(store, { ...msg, chatId: 'b' }).error);
+  for (const parentId of ['main', 'session']) {
+    assert.equal(resolveReplyBinding(store, { ...msg, parentId, rootId: 'mod' }).type, parentId);
+  }
+  assert.equal(store.pruneModuleReplyBindings('sample', 2), 1);
+  assert.equal(resolveReplyBinding(store, msg).type, 'main');
 });

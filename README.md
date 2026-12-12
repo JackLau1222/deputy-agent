@@ -261,3 +261,17 @@ npm run verify      # 两者都跑（提交前建议）
 - **写操作**：改 Jira / 改文件必须先向用户说明并等确认（prompt 约束）。
 - **收到即贴表情**：不另发消息，直接在你那条消息上贴 `OnIt`（处理中），完成后换成 `DONE`；失败则只移除。表情是 best-effort，发送失败不影响回复。
 - **日报 diff**：用 sqlite 里的 `jira_snapshot` 做 key 集合与状态差集，新增/变化/消失分开标，不靠模型自己回忆。
+
+## 外部模块（Module Host）
+
+默认读取 `~/.config/deputy-agent/modules.json`，可通过 `DEPUTY_MODULES_CONFIG` 指定路径。缺少文件时不加载任何模块。仅注册可信本地程序，它们以当前用户身份运行。
+
+```json
+{"modules":[{"id":"sample-mod","cwd":"/opt/sample-mod","command":["node","main.js"],"commands":["/sample"],"schedules":[{"job":"poll","every":"5m"},{"job":"summary","at":["08:00"]}],"output":{"mode":"dry-run","quietHours":"23:00-08:00","maxPerHour":6}}]}
+```
+
+宿主追加 `--deputy-v1`，标准输入为单个 JSON（`v:1`、毫秒时间 `now/deadlineMs`、`type` 为 schedule、command 或 reply，分别携带 job、command/args/rawText 或 text/replyContext）。数据目录和可选配置路径由 DEPUTY_DATA_DIR、DEPUTY_CONFIG_PATH 提供。标准输出只写一个 JSON，例如 `{"ok":true,"outputs":[{"kind":"alert","title":"通知","markdown":"内容","dedupeKey":"a"}]}`。交互响应可带同格式的 reply 和其中的 replyContext，直接发送并支持连续引用。
+
+默认 dry-run 只记录，live 实际投递，muted 忽略新通知。静默期和超限通知延后汇总，urgent 可直接发送。授权私聊使用 `/mod list|reload`、`/mod status|pause|resume <id>`、`/mod run <id> <job>`、`/mod mode <id> dry-run|live|muted`。
+
+显式开启 `ai.enabled` 后，通过 DEPUTY_RPC_SOCKET 指向的 Unix 套接字 POST /v1/ai/complete，使用 Bearer DEPUTY_RPC_TOKEN 和 JSON 请求体（prompt 必填）。授权仅本次运行有效。启用 Grok 前需确认本机版本的空工具列表确实禁用工具；Codex read-only 沙箱允许读取本地文件，不允许联网。

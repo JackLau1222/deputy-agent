@@ -24,7 +24,13 @@ import { approvals } from './approvals.js';
 import { discoverLive, sendLive } from './live.js';
 import { startSelfEdit, confirmSelfEdit, headCommit } from './selfedit/run.js';
 import { createCommandRouter } from './commands.js';
-import { resolveReplySession } from './reply-routing.js';
+import path from 'node:path';
+import { createMessage } from './llm.js';
+import { createModuleHost } from './modules/host.js';
+import { createModuleRunner } from './modules/runner.js';
+import { createModuleRpcServer, createDefaultCompleteAi } from './modules/rpc.js';
+import { createModuleOutputPolicy } from './modules/output.js';
+import { resolveReplyBinding, bindModuleReply } from './reply-routing.js';
 
 let mcp = {};
 let wsClient;
@@ -41,7 +47,16 @@ const control = createControl({
   },
 });
 
+const resolveModuleChat = () => config.adminChatId || store.getJson('control:ownerChatId') || store.getJson('last_chat_id');
+const rpc = createModuleRpcServer({ store, log, maxConcurrency: config.modules.rpcMaxConcurrency,
+  defaultTimeoutMs: config.modules.rpcTimeoutMs, completeAi: createDefaultCompleteAi({ config, createMessage, runCliAgent }) });
+const moduleDeps = { store, log, deliver: sendRichReply, resolveChatId: resolveModuleChat, bindReply: bindModuleReply };
+const modules = createModuleHost({ ...moduleDeps, configPath: config.modules.configPath,
+  dataRoot: path.join(config.dataDir, 'modules'), sendText, rpc, runner: createModuleRunner({ rpc, log }),
+  outputPolicy: createModuleOutputPolicy(moduleDeps), reservedCommands: () => commands.reservedTriggers() });
+
 const commands = createCommandRouter({
+  modules,
   control,
   store,
   sendText,
@@ -238,9 +253,15 @@ async function handleIncoming(msg, source = 'ws') {
   try {
     // Quoted prose (including bare-word aliases) belongs to its original agent.
     // Only explicit slash commands may override that binding.
-    const quoted = resolveReplySession(store, msg);
+    const quoted = resolveReplyBinding(store, msg);
+    if (quoted?.error) {
+      await sendText(msg.chatId, quoted.error);
+      await reactSettle(msg.messageId, msg.reactionId, true);
+      return;
+    }
     const main = /^\/chat\s+/i.test(text);
-    if (quoted && !text.startsWith('/')) handled = await control.route(msg, text);
+    if (quoted?.type === 'module' && !text.startsWith('/')) handled = modules.handleReply(msg, quoted, text);
+    else if (quoted && !text.startsWith('/')) handled = await control.route(msg, text);
     else if (!main) handled = await commands.dispatch(msg, text) || await control.route(msg, text);
   } catch (err) {
     log.error('命令处理异常:', err?.stack ?? err);
@@ -280,6 +301,7 @@ function knownChats() {
 }
 
 function runRetentionPrune() {
+  modules.prune();
   const now = Date.now();
   const pruned = store.prune({
     seenBeforeMs: now - config.retention.seenEventsDays * 86_400_000,
@@ -308,6 +330,8 @@ async function main() {
   }
   const bootId = store.recordBoot({ pid: process.pid, version: headCommit() });
 
+  await modules.start();
+  setInterval(() => modules.tick(), 5000).unref();
   runRetentionPrune();
   setInterval(runRetentionPrune, 6 * 3_600_000).unref?.();
 
@@ -387,6 +411,7 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
       /* ignore */
     }
     stopScheduler();
+    modules.stop();
     store.close();
     process.exit(0);
   });
